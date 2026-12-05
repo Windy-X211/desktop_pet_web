@@ -1161,16 +1161,21 @@ function seatPose() {
     };
   }
   if (seat.lying) {
+    // 躺姿：髋绕 Z 转 88° → 身体横过来、头朝屏幕左。
+    // 手臂不要再抬（armRaise 绕世界 Z，躺下之后那是往屏幕上方掀），
+    // 抬 1° 就和大腿错开一条线 —— 归零后大臂自然顺着身体轴线铺开，
+    // 和同侧大腿落在同一条直线上。腿也收到接近伸直，膝盖只留一点点松。
     return {
       bones: [
         ['hips', 0, 0, 88],
-        ['leftUpperLeg', -6, 0, 0], ['rightUpperLeg', -4, 0, 0],
-        ['leftLowerLeg', 10, 0, 0], ['rightLowerLeg', 8, 0, 0],
-        ['leftFoot', -6, 0, 0], ['rightFoot', -6, 0, 0],
-        ['spine', 0, 0, -4], ['chest', 0, 0, -2], ['neck', 0, 0, -3], ['head', 0, 0, -6]
+        ['leftUpperLeg', -2, 0, 0], ['rightUpperLeg', -1, 0, 0],
+        ['leftLowerLeg', 7, 0, 0], ['rightLowerLeg', 6, 0, 0],
+        ['leftFoot', -5, 0, 0], ['rightFoot', -5, 0, 0],
+        ['spine', 0, 0, -3], ['chest', 0, 0, -2], ['neck', 0, 0, -2], ['head', 0, 0, -5],
+        ['leftLowerArm', 6, 0, 0], ['rightLowerArm', 6, 0, 0]
       ],
-      armSwing: -4,
-      armRaise: { left: 14, right: 4 }
+      armSwing: 0,
+      armRaise: { left: 0, right: 0 }
     };
   }
   const P = SIT_POSES[seat.poseIdx % SIT_POSES.length];
@@ -1312,6 +1317,7 @@ const PEEK = {
   outMs: 1600,         // 露头停多久
   band: 56,            // 髋离边多少以内算「靠在边上」
 };
+const _pkC = new THREE.Vector3();
 
 const peek = {
   on: false,
@@ -1398,19 +1404,18 @@ function syncPeekToTarget() {
 function applyPeekPosition(ms) {
   const b = peekBounds();
   if (!b) return;
-  const half = peek.half || bodyHalfPx();
   const inward = -peek.side;
   const ty = b.y;
+  const ppm = pxPerMeterNow() || 260;
   let anchorPx;
   if (peek.stage === 'in') {
     const hp = boneScreen('hips');
     if (!hp) return;
-    anchorPx = hp.x - inward * 0.62 * half;      // 髋退到边外 0.62 个半身宽
+    anchorPx = hp.x - inward * 0.34 * ppm;      // 髋退到边外 34cm
   } else {
     const hd = boneScreen('head');
     if (!hd) return;
-    const inset = (peek.stage === 'out' ? 0.62 : 0.22) * half;
-    anchorPx = hd.x - inward * inset;            // 头心落在边线内侧
+    anchorPx = hd.x - inward * peekInsetM() * ppm;   // 头心落在边线内侧
   }
   const tx = Math.round(peek.anchorX - anchorPx);
   peek.cmdX = tx;
@@ -1426,9 +1431,8 @@ function peekServo(now) {
   const b = peekBounds();
   const hd = boneScreen('head');
   if (!b || !hd) return;
-  const half = peek.half || bodyHalfPx();
   const inward = -peek.side;
-  const inset = (peek.stage === 'out' ? 0.62 : 0.22) * half;
+  const inset = peekInsetM() * (pxPerMeterNow() || 260);
   const want = Math.round(peek.anchorX - (hd.x - inward * inset));
   const cur = peek.cmdX != null ? peek.cmdX : Math.round(b.x);
   if (Math.abs(want - cur) > 1) {
@@ -1438,21 +1442,31 @@ function peekServo(now) {
 }
 
 /* ---- 抓边的手：直接把两只手 IK 到边线上 ----
- * 定位只保证「头」的位置，手要落在哪儿由这里算：边线在窗口内的像素 x ，
- * 一上一下两个高度都在身体前方 20cm 处，于是手天然「在身体前、一上一下、连成竖线」。 */
-const _pkA = new THREE.Vector3();
-const _pkB = new THREE.Vector3();
-const _pkC = new THREE.Vector3();
-const _pkD = new THREE.Vector3();
+ * 目标点全部按「头骨的世界坐标 + 横向内缩量」推出来，不走屏幕投影：
+ * 投影一旦碰上缩放/轨道角，像素→世界就会算到别处，手看着就「没伸出来」。
+ * 边线 = 头心往外 insetM 的那条竖线（insetM 由头的内缩像素按 px/米 换算），
+ * 于是两只手自然落在边线上、一上一下、都在身体前面 12cm。 */
+function boneWorld(k) {
+  const n = NORM.get(k);
+  if (!n) return null;
+  n.updateWorldMatrix(true, false);
+  return n.getWorldPosition(new THREE.Vector3());
+}
 
-function screenToWorldPx(px, py, out) {
-  const ndcX = (px / window.innerWidth) * 2 - 1;
-  const ndcY = -(py / window.innerHeight) * 2 + 1;
-  _pkD.set(ndcX, ndcY, 0.5).unproject(camera).sub(camera.position).normalize();
-  const fwd = camera.getWorldDirection(_pkC);
-  const denom = _pkD.dot(fwd);
-  const t = Math.abs(denom) > 1e-3 ? _pkA.copy(camTarget).sub(camera.position).dot(fwd) / denom : 5;
-  return out.copy(camera.position).addScaledVector(_pkD, Math.max(0.2, t));
+/* 头心离边线的距离（米）。不用「半身宽」换算：这个模型两肩骨离得很近，
+ * 按肩宽算出来的内缩量只有 10 来像素，半张脸还在屏外。改成固定米数更好控。 */
+function peekInsetM() {
+  return peek.stage === 'out' ? 0.26 : 0.15;
+}
+
+/* 像素/米：拿头到髋的屏幕距离比世界距离，跟相机视野无关 */
+function pxPerMeterNow() {
+  const hd = boneScreen('head'), hp = boneScreen('hips');
+  const hw = boneWorld('head'), pw = boneWorld('hips');
+  if (!hd || !hp || !hw || !pw) return 0;
+  const dpx = Math.abs(hd.y - hp.y);
+  const dm = Math.abs(hw.y - pw.y);
+  return dm > 0.02 ? dpx / dm : 0;
 }
 
 /* 掌面摆正：手指朝下（沿边线），掌心的法线水平朝屏外 —— 手掌平面与竖边线平行 */
@@ -1467,7 +1481,7 @@ function orientPalm(side, w) {
   const qa = new THREE.Quaternion().setFromUnitVectors(curY, down);
   const q1 = qa.clone().multiply(q);
   const nz = curZ.applyQuaternion(qa).normalize();
-  const hint = new THREE.Vector3(-(-peek.side), 0, 0);      // 掌心朝屏外
+  const hint = new THREE.Vector3(peek.side, 0, 0);          // 掌心朝屏外
   const p1 = nz.addScaledVector(down, -nz.dot(down));
   const p2 = hint.addScaledVector(down, -hint.dot(down));
   let q2 = q1;
@@ -1485,23 +1499,33 @@ function orientPalm(side, w) {
 
 function peekArms(w) {
   if (!vrm || !NORM.get('leftHand') || w <= 0.02) return;
-  const b = peekBounds();
-  const ch = boneScreen('chest');
-  const hp = boneScreen('hips');
-  if (!b || !ch || !hp) return;
-  const edgePx = peek.anchorX - b.x;                 // 边线在窗口内的像素 x
-  const upY = ch.y - 2;                              // 上手：胸口高度
-  const loY = Math.max(hp.y + 8, upY + 76);          // 下手：髋高度，至少再低 76px
-  const near = peek.side < 0 ? 'right' : 'left';     // 靠边那只手抓得高
+  const hw = boneWorld('head'), nw = boneWorld('neck'), cw = boneWorld('chest');
+  if (!hw || !nw || !cw) return;
+  const ppm = pxPerMeterNow();
+  if (ppm < 20) return;
+  const inward = -peek.side;
+  const insetM = peekInsetM();                        // 头心到边线的距离（米）
+  const x = hw.x - inward * insetM;                   // 边线
+  const upY = nw.y - 0.08;                            // 上手：下巴下方一点
+  const loY = upY - 0.16;                             // 下手：再低 16cm（一上一下）
+  const fwd = camera.getWorldDirection(_pkC).normalize().multiplyScalar(-0.10);
+  const tUp = new THREE.Vector3(x, upY, cw.z).add(fwd);
+  const tLo = new THREE.Vector3(x, loY, cw.z).add(fwd);
+  const near = peek.side < 0 ? 'left' : 'right';      // 靠边那只手抓得高
   const far = near === 'left' ? 'right' : 'left';
-  const tUp = screenToWorldPx(edgePx, upY, new THREE.Vector3());
-  const tLo = screenToWorldPx(edgePx, loY, new THREE.Vector3());
-  const fwd = camera.getWorldDirection(_pkC).normalize().multiplyScalar(-0.20);   // 手在身体前面
-  tUp.add(fwd); tLo.add(fwd);
   solveArm(near, tUp, w, vrm, NORM, true);
   solveArm(far, tLo, w, vrm, NORM, true);
   orientPalm(near, w);
   orientPalm(far, w);
+  // 诊断：手到底落没落在边线上（每 0.8s 一行）
+  if (performance.now() - (peek.logAt || 0) > 800) {
+    peek.logAt = performance.now();
+    const l = boneScreen('leftHand'), r = boneScreen('rightHand');
+    const edgePx = peek.anchorX - (peekBounds() || {}).x;
+    console.log('[peek] arms w=' + w.toFixed(2) + ' edge=' + (edgePx || 0).toFixed(0) +
+      ' gap=' + (ppm || 0).toFixed(0) + 'px/m L=' + (l ? l.x.toFixed(0) + ',' + l.y.toFixed(0) : '-') +
+      ' R=' + (r ? r.x.toFixed(0) + ',' + r.y.toFixed(0) : '-'));
+  }
 }
 
 /* 藏身姿势：身体和屏幕平行（正面朝观众），整身歪向屏内一侧把头露出去。
@@ -1511,23 +1535,31 @@ function peekPose() {
   const inward = -peek.side;
   const hw = peek.headW;          // 探头
   const ow = peek.outW || 0;      // 再探出去一点
-  // 绕 Z：负值 = 往 +X 倒；总倾角按权重长到 36°，分摊到脊柱各节
-  const total = (10 + 26 * hw + 8 * ow) * -inward;
+  // 绕 Z：负值 = 往 +X 倒。倾角由髋部起手（46% 在髋），实测这样
+  // 「头 39px 内、胸刚好压在边线上、髋 26px 在屏外」，才像躲起来的
+  const total = (10 + 38 * hw + 8 * ow) * -inward;
   const roll = (k) => total * k;
+  const g = peek.gripW;
+  const near = peek.side < 0 ? 'left' : 'right';
+  const far = near === 'left' ? 'right' : 'left';
+  // 手臂的保底摆位：先让两条胳膊往前抬起来（万一 IK 没跑到，也是「手伸出来」而不是垂着），
+  // IK 会把它们再精确打到边线上
+  const raise = { left: 0, right: 0 };
+  raise[near] = 30 * g;
+  raise[far] = 12 * g;
   return {
     bones: [
-      ['hips', 0, 0, roll(0.14)],
-      ['spine', 0, 0, roll(0.30)],
-      ['chest', 0, 0, roll(0.24)],
-      ['upperChest', 0, 0, roll(0.12)],
+      ['hips', 0, 0, roll(0.46)],
+      ['spine', 0, 0, roll(0.21)],
+      ['chest', 0, 0, roll(0.17)],
       ['neck', 0, 0, roll(0.10)],
-      ['head', 3 * hw, 0, roll(0.10)],
+      ['head', 3 * hw, 0, roll(0.06)],
       ['leftUpperLeg', -2, 0, 0], ['rightUpperLeg', 2, 0, 0],
       ['leftLowerLeg', 6, 0, 0], ['rightLowerLeg', 4, 0, 0],
       ['leftFoot', 2, 0, 0], ['rightFoot', 1, 0, 0]
     ],
-    armSwing: 0,
-    armRaise: { left: 0, right: 0 }   // 手臂交给 IK
+    armSwing: -45 * g,                       // 往前抬手（世界 X），保底
+    armRaise: raise                          // 手臂最终位置交给 IK
   };
 }
 
@@ -1887,8 +1919,9 @@ function composeLife(dt) {
   }
 
   /* 5) 视线跟随（头 ±45°/±30°）+ 脊柱跟随鼠标横向位置
-   * 一律走一阶低通：光标轮询是 33ms 一跳，裸用会一抖一抖 */
-  if (settings.followMouse) {
+   * 一律走一阶低通：光标轮询是 33ms 一跳，裸用会一抖一抖
+   * 藏身时不跟光标：这时必须整张脸正对观众（探头是「从墙后看人」，不是去看鼠标） */
+  if (settings.followMouse && !peek.on) {
     const la = lookAtPose();
     if (la) {
       const k = 1 - Math.exp(-dt / 0.18);
@@ -1978,6 +2011,8 @@ function composeLife(dt) {
   if (peek.w > 0.001) {
     const pp = peekPose();
     for (const [bone, x, y, z] of pp.bones) add(bone, x, y, z, peek.w);
+    armSwing.left += pp.armSwing * peek.w;
+    armSwing.right += pp.armSwing * peek.w;
     armRaise.left += pp.armRaise.left * peek.w;
     armRaise.right += pp.armRaise.right * peek.w;
   }
@@ -2551,7 +2586,7 @@ function loop(now) {
       enabled: settings.motionLayer !== false,
       bones: state.overrides,
       resolve: resolveBone,
-      look: settings.followMouse ? lookSm : null,
+      look: settings.followMouse && !peek.on ? lookSm : null,
       t: now / 1000
     });
     updateRegions();
