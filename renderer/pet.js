@@ -1096,8 +1096,8 @@ const PEEK = {
   hideMs: [4500, 9000],// 藏多久冒一次头
   outMs: 1600,         // 露头停多久
   band: 56,            // 髋离边多少以内算「靠在边上」
-  hideGap: 0.75,       // 藏起来时髋越过边线几「半身宽」（0.75≈大半个身子在边外，手和半个头还露着）
-  outGap: 0.30         // 露头时髋回到边线内侧几「半身宽」
+  gripInset: 8,        // 藏着时双手离边线内侧多少 px（贴在线上）
+  outShift: 0.9        // 露头时双手往里挪几「半身宽」（上身整个出来）
 };
 
 const peek = {
@@ -1111,6 +1111,7 @@ const peek = {
   nextAt: 0,
   nearFrom: 0,
   cooldownUntil: 0,
+  positioned: false,
   debug: null
 };
 
@@ -1149,35 +1150,46 @@ function syncPeekToTarget() {
   if (Math.abs(ax - peek.anchorX) > 0.5) { peek.anchorX = ax; applyPeekPosition(0); }
 }
 
+/* 定位锚点改成「两只手的中点」：手要贴在竖着的边线上，
+ * 身体歪出去多少由姿态决定，不再用髋去猜。 */
 function applyPeekPosition(ms) {
   const b = seat.bounds;
-  const hip = boneScreen('hips');
-  if (!b || !hip) return;
+  if (!b) return;
+  const l = boneScreen('leftHand'), r = boneScreen('rightHand');
+  const handX = l && r ? (l.x + r.x) * 0.5 : (l || r || boneScreen('hips') || {}).x;
+  if (handX == null) return;
   const half = bodyHalfPx();
-  // side=-1 是左边缘：往边外挪 = hipX 更小；所以 hide 取正 gap、out 取负 gap
-  const gap = peek.phase === 'out' ? -PEEK.outGap : PEEK.hideGap * (peek.screen ? 1 : 0.55);
-  const hipX = peek.anchorX + peek.side * gap * half;
-  const tx = hipX - hip.x;
-  try { window.pet.seatMove(Math.round(tx), Math.round(b.y), ms == null ? 160 : ms); } catch (_) {}
+  const inward = -peek.side;                                  // 屏幕内侧方向
+  const d = peek.phase === 'out' ? PEEK.outShift * half : PEEK.gripInset;   // 手离边线多远（往里为正）
+  const tx = (peek.anchorX + inward * d) - handX;
+  try { window.pet.seatMove(Math.round(tx), Math.round(b.y), ms == null ? 240 : ms); } catch (_) {}
 }
 
+/* 藏身姿势：整个人歪向内、双手举高沿着竖边线抓，头再往里探
+ * 绕 Z 轴正角把头顶推向 -X，所以「朝屏幕内侧歪」= inward 取反再乘角度。 */
 function peekPose() {
-  // 屏幕左边那只手是模型的右手（面朝观众），所以抓边手 = 靠边那一侧的反手
+  // 屏幕左边那只手是模型的右手（面朝观众）
   const near = peek.side < 0 ? 'right' : 'left';
   const far = near === 'left' ? 'right' : 'left';
   const out = peek.phase === 'out';
-  const yaw = -peek.side * (out ? 16 : 26);     // 朝屏幕内侧看
+  const inward = -peek.side;
+  const roll = (deg) => -inward * deg;          // 正值 = 往屏幕内侧歪
+  const yaw = inward * (out ? 14 : 20);         // 朝屏幕内侧看
   return {
     bones: [
-      ['leftUpperLeg', -6, 0, 0], ['rightUpperLeg', -3, 0, 0],
-      ['leftLowerLeg', 20, 0, 0], ['rightLowerLeg', 12, 0, 0],
-      ['leftFoot', 8, 0, 0], ['rightFoot', 5, 0, 0],
-      ['spine', 2, 0, peek.side * -4], ['chest', 1, 0, peek.side * -2],
-      ['neck', out ? 3 : -2, yaw * 0.35, 0],
-      ['head', out ? 5 : -2, yaw, peek.side * 3]
+      // 髋先歪，整条腿跟着斜着垂在边外
+      ['hips', 0, 0, roll(17)],
+      ['leftUpperLeg', -9, 0, roll(-5)], ['rightUpperLeg', -4, 0, roll(-4)],
+      ['leftLowerLeg', 26, 0, 0], ['rightLowerLeg', 16, 0, 0],
+      ['leftFoot', 12, 0, 0], ['rightFoot', 8, 0, 0],
+      // 上身再叠一点侧弯，头最后补一段：手贴在线上，头明显进去
+      ['spine', 1, 0, roll(9)], ['chest', 1, 0, roll(6)],
+      ['neck', 2, yaw * 0.3, roll(5)],
+      ['head', out ? 4 : -1, yaw, roll(out ? 8 : 13)]
     ],
     armSwing: 0,
-    armRaise: { [near]: out ? 132 : 150, [far]: out ? 24 : 4 }
+    // 近侧手抓在边线上（高一点），远侧手跨过来抓在下面一点，形成上下一前一后的两只手
+    armRaise: { [near]: out ? 118 : 146, [far]: out ? 92 : 112 }
   };
 }
 
@@ -1190,11 +1202,13 @@ function peekStart(anchor) {
   peek.screen = anchor.screen;
   peek.hwnd = anchor.hwnd;
   peek.w = 0;
+  peek.positioned = false;
   peek.nextAt = performance.now() + PEEK.hideMs[0] + Math.random() * (PEEK.hideMs[1] - PEEK.hideMs[0]);
   peek.nearFrom = 0;
   stopWalk();
   if (brain.current) { brain.current = null; brain.fading.length = 0; }
-  applyPeekPosition();
+  // 先不挪：等姿势 weight 上来（updatePeek 里 w>0.6）再按真实手位一次性贴过去，
+  // 否则会先用站姿的手位挪一次、成型后再挪一次，看到的是两段跳
   console.log('[peek] hide side=' + anchor.side + ' screen=' + anchor.screen);
   return true;
 }
@@ -1228,6 +1242,18 @@ function peekToggle() {
 
 function peekCooldownClear() { peek.cooldownUntil = 0; }
 
+/* 诊断：头和双手相对边线的水平偏移（正数 = 在屏幕内侧）。
+ * 藏身时应该是 手 ≈ 0、头 明显为正 —— 这就是「手贴在线上、头探进来」。 */
+function peekProbe() {
+  const b = seat.bounds;
+  if (!b || !peek.on) return null;
+  const rel = (bone) => {
+    const p = boneScreen(bone);
+    return p ? Math.round(b.x + p.x - peek.anchorX) : null;
+  };
+  return { head: rel('head'), leftHand: rel('leftHand'), rightHand: rel('rightHand'), hips: rel('hips') };
+}
+
 function updatePeek(dt, now) {
   const on = settings.peekEdges !== false;
   if (!on) { if (peek.on) peekStop('off'); peek.w = 0; return; }
@@ -1241,6 +1267,8 @@ function updatePeek(dt, now) {
     // 拖拽 / 坐上别的地方 / 打开面板：立刻出来
     if (dragging || seat.mode || panelOpen()) { peekStop('interrupt'); return; }
     syncPeekToTarget();
+    // 姿势要等 weight 上来手才到位，位姿一旦基本成型就按真实手位再对一次
+    if (!peek.positioned && peek.w > 0.6) { peek.positioned = true; applyPeekPosition(180); }
     if (now >= peek.nextAt) {
       peek.phase = peek.phase === 'out' ? 'hide' : 'out';
       peek.nextAt = now + (peek.phase === 'out'
@@ -3313,7 +3341,7 @@ window.pet.onCommand(async (msg) => {
           candidate: seat.candidate ? { mode: seat.candidate.mode, dist: seat.candidate.dist } : null,
           debug: seat.debug,
           liftPx: Number(settings.seatLiftPx) || 0,
-          peek: { on: peek.on, phase: peek.phase, side: peek.side, screen: peek.screen, anchorX: peek.anchorX, w: +peek.w.toFixed(2), anchor: peek.debug }
+          peek: { on: peek.on, phase: peek.phase, side: peek.side, screen: peek.screen, anchorX: peek.anchorX, w: +peek.w.toFixed(2), anchor: peek.debug, probe: peekProbe() }
         });
       case 'peek.toggle':
         return reply(true, { result: peekToggle() });
