@@ -1015,15 +1015,12 @@ let traceBuf = null;
  * 姿态是 normalized 骨骼上的加法层，权重独立，坐上去期间走路与待机动作被压住。
  */
 const SEAT = {
-  probePx: 72,        // 脚底到窗口上边缘的探测半径
-  bandUp: 200,        // 脚在边沿上方多少以内算「靠近」（约 0.55m，宽松）
-  bandDown: 80,       // 脚在边沿下方多少以内也算（落在窗口里一点没关系）
-  barBandUp: 90,      // 任务栏用「髋」当探针：髋在栏上方多少以内才算靠近
-  barBandDown: 26,    // 髋已经压到栏下一点也认
+  barBandUp: 90,      // 坐窗口 / 任务栏统一用「髋」当探针：髋在沿上方多少以内才算靠近
+  barBandDown: 26,    // 髋已经压到沿下一点也认
   edgePx: 24,         // 屏幕左右边缘吸附距离
   holdMs: 400,        // 拖拽时按住的判定（松手时用于「粘住」）
   dragSnapMs: 220,    // 拖拽中在带内稳住这么久就自动吸附，不用松手
-  autoHoldMs: 800,    // 没拖拽时，脚停在边缘附近多久自己坐下
+  autoHoldMs: 800,    // 没拖拽时，髋停在边缘附近多久自己坐下
   cooldownMs: 300,    // 脱开冷却
   liftM: 0.05,        // 髋骨比坐面高多少（米）—— 髋骨在骨盆中心，臀底大约在它下面 5cm
   lieLiftM: 0.13,     // 躺姿时身体中线比边沿高多少
@@ -1165,7 +1162,8 @@ function boneScreen(bone) {
 }
 
 /* 找吸附点：其它窗口上边缘 > 任务栏 > 屏幕左右边缘
- * 用「脚底」当探针 —— 用户的直觉是把脚放在窗口上边缘，坐下去时再整体落到边沿上 */
+ * 坐窗口 / 任务栏统一用「髋」当探针，与落位锚点 hips 对齐：
+ * 髋进到沿上方 barBandUp 内（或已经压到沿下 barBandDown）才算靠近。 */
 function feetScreen() {
   let best = null;
   for (const k of ['leftFoot', 'rightFoot']) {
@@ -1179,46 +1177,38 @@ function feetScreen() {
 function findSeatCandidate(band) {
   const b = seat.bounds, area = seat.area;
   if (!b || !area) return null;
-  const up = band != null ? band : SEAT.bandUp;
-  const down = band != null ? band : SEAT.bandDown;
-  const f = feetScreen();
-  if (!f) return null;
-  const soul = 0.04 * pxPerMeter();          // 脚骨到脚底
-  const sx = b.x + f.x, sy = b.y + f.y + soul;
-  seat.debug = { sx: Math.round(sx), sy: Math.round(sy), up, down, rects: seat.rects.length, nearest: null };
+  const up = band != null ? band : SEAT.barBandUp;
+  const down = band != null ? band : SEAT.barBandDown;
+  const hip = boneScreen('hips');
+  if (!hip) return null;
+  const hx = b.x + hip.x;
+  const hy = b.y + hip.y + 0.05 * pxPerMeter();   // 髋骨 → 臀底
+  seat.debug = { sx: Math.round(hx), sy: Math.round(hy), up, down, rects: seat.rects.length, nearest: null };
 
   let best = null;
   let bestD = Infinity;
   for (const r of seat.rects) {
-    if (sx < r.x + 12 || sx > r.x + r.w - 12) continue;
-    const d = sy - r.y;                      // 正数 = 脚在边沿下方
+    if (hx < r.x + 12 || hx > r.x + r.w - 12) continue;
+    const d = hy - r.y;                      // 正数 = 髋在边沿下方
     if (d < -up || d > down) continue;
     if (Math.abs(d) < bestD) {
       bestD = Math.abs(d);
-      best = { mode: 'window', target: r, edgeX: clamp(sx, r.x + 48, r.x + r.w - 48), edgeY: r.y, dist: Math.round(d) };
+      best = { mode: 'window', target: r, edgeX: clamp(hx, r.x + 48, r.x + r.w - 48), edgeY: r.y, dist: Math.round(d) };
     }
   }
   if (seat.debug) seat.debug.nearest = best ? best.dist : seat.debug.nearest;
   if (best) return best;
 
-  /* 任务栏单独用「髋」当探针：脚伸出去老远就先吸附，人是还没走过去就坐下了。
-     髋进到栏上方 90px 内（或已经压在栏上 26px）才算到位。 */
+  /* 任务栏：同一髋点压到栏判定带内即认。 */
   const barY = area.y + area.height;
-  const hip = boneScreen('hips');
-  if (hip) {
-    const hx = b.x + hip.x;
-    const hy = b.y + hip.y + 0.05 * pxPerMeter();   // 髋骨 → 臀底
-    const db = hy - barY;
-    if (db >= -SEAT.barBandUp && db <= SEAT.barBandDown && hx > area.x && hx < area.x + area.width) {
-      return { mode: 'taskbar', target: { x: area.x, y: barY, w: area.width, h: 0 }, edgeX: clamp(hx, area.x + 48, area.x + area.width - 48), edgeY: barY, dist: Math.round(db) };
-    }
+  const db = hy - barY;
+  if (db >= -SEAT.barBandUp && db <= SEAT.barBandDown && hx > area.x && hx < area.x + area.width) {
+    return { mode: 'taskbar', target: { x: area.x, y: barY, w: area.width, h: 0 }, edgeX: clamp(hx, area.x + 48, area.x + area.width - 48), edgeY: barY, dist: Math.round(db) };
   }
 
   // 屏幕边缘挂（edgeL/edgeR，一只手高举抓住边沿）只在没开「贴边藏身」时才用。
   // 两个都要抢屏幕边：挂着就永远不会「藏」，姿势也和探头那套对不上 —— 开关开着就让位给藏身。
   if (settings.edgeHang !== false && settings.peekEdges === false) {
-    const hip2 = hip || f;
-    const hx = b.x + hip2.x;
     if (hx - area.x <= SEAT.edgePx) return { mode: 'edgeL', target: { x: area.x, y: area.y, w: 0, h: area.height }, edgeX: area.x, edgeY: area.y, dist: 0 };
     if (area.x + area.width - hx <= SEAT.edgePx) return { mode: 'edgeR', target: { x: area.x + area.width, y: area.y, w: 0, h: area.height }, edgeX: area.x + area.width, edgeY: area.y, dist: 0 };
   }
@@ -1726,7 +1716,9 @@ function peekServo(now) {
  * 判据用窗口内坐标（edgeLocal 来自主进程裁剪时用的同一份 bounds），
  * 与窗口当前在哪完全无关，所以窗口怎么动都不会带偏。 */
 function peekHeadInsetM() {
-  if (peek.stage === 'in') return -0.22;      // 负 = 缩到边线外侧，被裁掉
+  // 'in' 阶段整只人缩到边线外侧：0.15m 已足够（头半宽 0.09m，离边线 0.15 就整个看不见了），
+  // 再深只是白跑一趟，回程也更远
+  if (peek.stage === 'in') return -0.15;
   return peekInsetM();                        // out / grip / peek 与手臂用的边线同一份
 }
 
@@ -1775,9 +1767,10 @@ function peekInward() {
  * 压到 0.06 米才是「肩压在边线上、胸以下全在屏外」，只露一颗头和两只手。 */
 function peekInsetM() {
   if (peek.screen) {
-    if (peek.stage === 'out') return 0.14;
-    if (peek.stage === 'grip') return 0.05;
-    return 0.06;
+    // 屏幕边藏身：头心离边线多远（米）。太小就只剩半颗脑袋挂在屏幕边上，看着「太靠外」
+    if (peek.stage === 'out') return 0.17;
+    if (peek.stage === 'grip') return 0.10;
+    return 0.10;
   }
   return peek.stage === 'out' ? 0.26 : 0.15;
 }
@@ -2216,7 +2209,7 @@ function updateSeat(dt, now) {
       seatSnap(c);
     }
   } else if (!dragging && Date.now() >= seat.cooldownUntil && !panelOpen()) {
-    // 不拖也认：脚停在边缘附近一小会儿就自己坐下（正在迈步时不打断）
+    // 不拖也认：髋停在边缘附近一小会儿就自己坐下（正在迈步时不打断）
     const c = findSeatCandidate();
     seat.candidate = c;
     seat.holdFrom = 0;
