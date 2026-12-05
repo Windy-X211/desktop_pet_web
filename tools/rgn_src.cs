@@ -14,6 +14,8 @@ class Rgn
     [DllImport("gdi32.dll")]
     static extern int CombineRgn(IntPtr dst, IntPtr s1, IntPtr s2, int mode);
     [DllImport("gdi32.dll")]
+    static extern bool PtInRegion(IntPtr hrgn, int x, int y);
+    [DllImport("gdi32.dll")]
     static extern bool DeleteObject(IntPtr o);
     [DllImport("user32.dll")]
     static extern bool RedrawWindow(IntPtr h, IntPtr r, IntPtr rg, uint flags);
@@ -48,6 +50,26 @@ class Rgn
             DeleteObject(tmp);
             Console.WriteLine("win=" + wr.L + "," + wr.T + "," + (wr.R - wr.L) + "," + (wr.B - wr.T)
                 + " kind=" + kind + " box=" + (okBox > 0 ? box.L + "," + box.T + "," + box.R + "," + box.B : "none"));
+            return 0;
+        }
+
+        if (a[1] == "hit")
+        {
+            // 自检用：rgn.exe <hwnd> hit x,y[,x,y ...] → 打印每个点在不在区域里（窗口坐标、物理像素）
+            IntPtr tmp = CreateRectRgn(0, 0, 1, 1);
+            int kind = GetWindowRgn(hwnd, tmp);
+            if (kind == 0) { Console.WriteLine("no region"); return 1; }
+            var sb = new System.Text.StringBuilder();
+            for (int i = 2; i < a.Length; i++)
+            {
+                string[] p = a[i].Split(',');
+                int x = int.Parse(p[0]), y = int.Parse(p[1]);
+                bool inR = PtInRegion(tmp, x, y);
+                if (sb.Length > 0) sb.Append(' ');
+                sb.Append(x).Append(',').Append(y).Append('=').Append(inR ? "in" : "out");
+            }
+            DeleteObject(tmp);
+            Console.WriteLine(sb.ToString());
             return 0;
         }
 

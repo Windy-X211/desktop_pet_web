@@ -1515,7 +1515,8 @@ function peekHitAt(x, y) {
     const dx = x - p.x, dy = y - p.y;
     return dx * dx + dy * dy <= r * r;
   };
-  if (!(near('head', rh) || near('leftHand', rw) || near('rightHand', rw))) return false;
+  if (!(near('head', rh) || near('leftHand', rw) || near('rightHand', rw) ||
+        near('hips', Math.max(52, 0.3 * ppm)) || near('leftFoot', 0.16 * ppm) || near('rightFoot', 0.16 * ppm))) return false;
   if (!peek.screen && peek.hwnd != null) {
     const r = seat.rects.find((q) => q.id === peek.hwnd);
     if (r) {

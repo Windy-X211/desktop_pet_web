@@ -807,17 +807,24 @@ function applyShapeNow() {
   const cut = shapeCut;
   if (cut && cut.w > 0 && cut.h > 0) {
     const sl = Math.max(0, Math.round(shapeSlack));
-    // 只是一条竖带、整窗高度：不做上下横带。
-    // 做上下横带就会在身体中间横着切一刀（目标窗口比我们窗口矮时特别明显）。
+    const cl = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    // 目标窗口在我的窗口坐标里的左右/下三条边
+    const l = cl(Math.round(cut.x - b.x), 0, W);
+    const r = cl(Math.round(cut.x + cut.w - b.x), 0, W);
+    const bo = cl(Math.round(cut.y + cut.h - b.y), 0, H);
+    rects = [];
+    // 1) 竖带：藏在左边线/右边线外侧的那一条（整窗高，绝不在身体中间横切）
     if (shapeSide < 0) {
-      const L = Math.round(cut.x - b.x);
-      const w = Math.max(1, Math.min(L + sl, W));
-      rects = [{ x: 0, y: 0, width: w, height: H }];
+      rects.push({ x: 0, y: 0, width: Math.max(1, Math.min(l + sl, W)), height: H });
     } else {
-      const R = Math.round(cut.x + cut.w - b.x);
-      const x = Math.max(0, Math.min(R - sl, W - 1));
-      rects = [{ x, y: 0, width: W - x, height: H }];
+      const x = Math.max(0, Math.min(r - sl, W - 1));
+      rects.push({ x, y: 0, width: W - x, height: H });
     }
+    // 2) 第二条裁剪线：目标窗口【下边缘】以下不归它管，就不该被裁掉 ——
+    //    模型藏在窗口右下角时，腿会垂到窗口下面，那块必须露出来。
+    //    只补下边缘（上边缘保持整高竖带，不动原来的行为），
+    //    横向仍限制在目标窗口的范围内，绝不往窗口另一侧再长出一条「影子」。
+    if (r - l > 0 && bo < H) rects.push({ x: l, y: bo, width: r - l, height: H - bo });
   }
   if (!rects || !rects.length) rects = [{ x: 0, y: 0, width: W, height: H }];
   shapeLastRects = rects;
