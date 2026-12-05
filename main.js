@@ -552,6 +552,7 @@ let rectProc = null;
 let rectCache = { t: 0, wins: [] };
 let rectBuf = '';
 let rectRestartAt = 0;
+let rectStartAt = 0;
 
 function startRectScan() {
   if (rectProc) return;
@@ -566,6 +567,7 @@ function startRectScan() {
     rectProc = null;
     return;
   }
+  rectStartAt = Date.now();
   rectProc.stdout.setEncoding('utf8');
   rectProc.stdout.on('data', (d) => {
     rectBuf += d;
@@ -586,6 +588,9 @@ function startRectScan() {
   });
   rectProc.on('exit', (code) => {
     log('[rects] exit ' + code);
+    if (Date.now() - rectStartAt < 2500 && code !== 0) {
+      log('[rects] 脚本立即退出：优先怀疑 tools/win_rects.ps1 少了 UTF-8 BOM（Windows PowerShell 5.1 会按 GBK 解析中文注释并报语法错）');
+    }
     rectProc = null;
     rectCache = { t: 0, wins: [] };
     rectRestartAt = Date.now() + 3000;   // 脚本改坏时别疯狂重启

@@ -1,4 +1,4 @@
-# win_rects.ps1 —— 顶层窗口矩形枚举器（给桌宠「坐窗口」用）
+﻿# win_rects.ps1 —— 顶层窗口矩形枚举器（给桌宠「坐窗口」用）
 #
 #   pwsh -NoProfile -File tools/win_rects.ps1 -IntervalMs 100 -ExcludePid 12345
 #

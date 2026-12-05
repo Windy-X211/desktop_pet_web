@@ -791,12 +791,13 @@ let traceBuf = null;
  * 姿态是 normalized 骨骼上的加法层，权重独立，坐上去期间走路与待机动作被压住。
  */
 const SEAT = {
-  probePx: 24,     // 上边缘探测半径
-  edgePx: 12,      // 屏幕左右边缘吸附距离
-  holdMs: 1000,    // 按住多久才允许坐
-  cooldownMs: 300, // 脱开冷却
-  liftM: 0.10,     // 髋骨比坐面高多少（米）
-  lieLiftM: 0.13,  // 躺姿时身体中线比边沿高多少
+  probePx: 72,      // 脚底到目标上边缘的探测半径（原版 24px 是按脚算的，这里放宽到 ~0.2m）
+  edgePx: 24,       // 屏幕左右边缘吸附距离
+  holdMs: 400,      // 拖拽时按住多久才允许坐
+  autoHoldMs: 800,  // 没拖拽时，脚停在边缘附近多久自己坐下
+  cooldownMs: 300,  // 脱开冷却
+  liftM: 0.10,      // 髋骨比坐面高多少（米）
+  lieLiftM: 0.13,   // 躺姿时身体中线比边沿高多少
   lieAfterMs: 60000
 };
 
@@ -815,6 +816,10 @@ const seat = {
   bounds: null,
   area: null,
   positioned: true,
+  autoFrom: 0,
+  snooze: false,
+  readyAt: 0,
+  warnAt: 0,
   sitAt: 0
 };
 
@@ -849,18 +854,30 @@ function boneScreen(bone) {
   return { x: (_seatV.x * 0.5 + 0.5) * window.innerWidth, y: (-_seatV.y * 0.5 + 0.5) * window.innerHeight };
 }
 
-/* 找吸附点：其它窗口上边缘 > 任务栏 > 屏幕左右边缘 */
+/* 找吸附点：其它窗口上边缘 > 任务栏 > 屏幕左右边缘
+ * 用「脚底」当探针 —— 用户的直觉是把脚放在窗口上边缘，坐下去时再整体落到边沿上 */
+function feetScreen() {
+  let best = null;
+  for (const k of ['leftFoot', 'rightFoot']) {
+    const p = boneScreen(k);
+    if (!p) continue;
+    if (!best || p.y > best.y) best = p;   // 屏幕 y 向下，取更低的那只脚
+  }
+  return best;
+}
+
 function findSeatCandidate() {
   const b = seat.bounds, area = seat.area;
   if (!b || !area) return null;
-  const h = boneScreen('hips');
-  if (!h) return null;
-  const sx = b.x + h.x, sy = b.y + h.y;
+  const f = feetScreen();
+  if (!f) return null;
+  const soul = 0.04 * pxPerMeter();          // 脚骨到脚底
+  const sx = b.x + f.x, sy = b.y + f.y + soul;
 
   let best = null;
   let bestD = SEAT.probePx + 1;
   for (const r of seat.rects) {
-    if (sx < r.x + 40 || sx > r.x + r.w - 40) continue;
+    if (sx < r.x + 30 || sx > r.x + r.w - 30) continue;
     const d = Math.abs(sy - r.y);
     if (d < bestD) {
       bestD = d;
@@ -870,13 +887,15 @@ function findSeatCandidate() {
   if (best) return best;
 
   const barY = area.y + area.height;
-  if (Math.abs(sy - barY) <= SEAT.probePx + 6 && sx > area.x && sx < area.x + area.width) {
+  if (Math.abs(sy - barY) <= SEAT.probePx && sx > area.x && sx < area.x + area.width) {
     return { mode: 'taskbar', target: { x: area.x, y: barY, w: area.width, h: 0 }, edgeX: clamp(sx, area.x + 48, area.x + area.width - 48), edgeY: barY };
   }
 
   if (settings.edgeHang !== false) {
-    if (sx - area.x <= SEAT.edgePx) return { mode: 'edgeL', target: { x: area.x, y: area.y, w: 0, h: area.height }, edgeX: area.x, edgeY: area.y };
-    if (area.x + area.width - sx <= SEAT.edgePx) return { mode: 'edgeR', target: { x: area.x + area.width, y: area.y, w: 0, h: area.height }, edgeX: area.x + area.width, edgeY: area.y };
+    const hip = boneScreen('hips') || f;
+    const hx = b.x + hip.x;
+    if (hx - area.x <= SEAT.edgePx) return { mode: 'edgeL', target: { x: area.x, y: area.y, w: 0, h: area.height }, edgeX: area.x, edgeY: area.y };
+    if (area.x + area.width - hx <= SEAT.edgePx) return { mode: 'edgeR', target: { x: area.x + area.width, y: area.y, w: 0, h: area.height }, edgeX: area.x + area.width, edgeY: area.y };
   }
   return null;
 }
@@ -977,6 +996,8 @@ function seatStand(reason) {
   seat.target = null;
   seat.edge = null;
   seat.holdFrom = 0;
+  seat.autoFrom = 0;
+  seat.snooze = true;                  // 刚站起来别立刻又被同一个边缘吸回去
   seat.cooldownUntil = Date.now() + SEAT.cooldownMs;
   seat.positioned = true;
 }
@@ -993,6 +1014,11 @@ function updateSeat(dt, now) {
   if (now >= seat.nextScanAt) {
     seat.nextScanAt = now + (dragging ? 66 : 125);
     refreshSeatGeom();
+  }
+  // 一条矩形都拿不到，八成是枚举器没起来（脚本编码坏了会直接退出）
+  if (!seat.rects.length && now - seat.warnAt > 5000) {
+    seat.warnAt = now;
+    console.warn('[seat] 没有窗口矩形，检查 pet.log 里的 [rects] 行');
   }
 
   if (seat.mode) {
@@ -1012,11 +1038,27 @@ function updateSeat(dt, now) {
 
   if (dragging && Date.now() >= seat.cooldownUntil) {
     seat.candidate = findSeatCandidate();
-    if (!seat.candidate) seat.holdFrom = 0;
-    else if (!seat.holdFrom) seat.holdFrom = Date.now();
+    if (!seat.candidate) { seat.holdFrom = 0; seat.autoFrom = 0; }
+    else if (!seat.holdFrom) { seat.holdFrom = Date.now(); console.log('[seat] candidate ' + seat.candidate.mode); }
+  } else if (!dragging && Date.now() >= seat.cooldownUntil && !panelOpen()) {
+    // 不拖也认：脚停在边缘附近一小会儿就自己坐下（正在迈步时不打断）
+    const c = findSeatCandidate();
+    seat.candidate = c;
+    seat.holdFrom = 0;
+    if (seat.snooze && !c) seat.snooze = false;   // 离开边缘才解除「刚站起来」的屏蔽
+    // 自动坐只认「别的窗口上边缘」：任务栏是默认站位，上去就自动坐会像卡住了
+    const auto = c && c.mode === 'window' && !seat.snooze && !walk.on && walk.fade < 0.01;
+    if (!seat.readyAt) seat.readyAt = now + 4000;  // 刚起来/刚加载先给 4s 缓冲
+    if (auto && now > seat.readyAt) {
+      if (!seat.autoFrom) seat.autoFrom = Date.now();
+      else if (Date.now() - seat.autoFrom >= SEAT.autoHoldMs) { seat.autoFrom = 0; seatSnap(c); }
+    } else {
+      seat.autoFrom = 0;
+    }
   } else {
     seat.candidate = null;
     seat.holdFrom = 0;
+    seat.autoFrom = 0;
   }
 }
 
@@ -1967,11 +2009,13 @@ window.addEventListener('mouseup', () => {
     // 点一下没拖动 = 摸头
     startAction('pat');
   }
-  // 拖到窗口上边缘按住够久再松手 → 坐上去（对应原版 holdSeconds 判定）
-  if (dragging && dragMoved >= 4 && seat.holdFrom && Date.now() - seat.holdFrom >= SEAT.holdMs) {
+  // 拖到窗口上边缘附近松手就坐（对应原版 holdSeconds：停够 400ms 的话，
+// 松手时人已经抖出探测带也照样认，手感是「粘」的）
+  if (dragging && seat.candidate) {
+    const held = seat.holdFrom && Date.now() - seat.holdFrom >= SEAT.holdMs;
     const cached = seat.candidate;
     refreshSeatGeom().then(() => {
-      const c = findSeatCandidate() || cached;   // 松手瞬间用最新窗口矩形复核一次
+      const c = findSeatCandidate() || (held ? cached : null);
       if (c) seatSnap(c);
     });
   }
