@@ -1403,12 +1403,17 @@ function syncPeekToTarget() {
   }
   peek.missAt = 0;
   const ax = peek.side > 0 ? r.x + r.w : r.x;
-  if (Math.abs(ax - peek.anchorX) <= 0.5 && peek.cmdX != null) return false;
+  // 上下也跟着：保持「我比窗口顶边低多少」这个差值不变
+  const wantY = peek.relY != null ? Math.round(r.y + peek.relY) : null;
+  const movedX = Math.abs(ax - peek.anchorX) > 0.5;
+  const movedY = wantY != null && (peek.cmdY == null || Math.abs(wantY - peek.cmdY) > 0.5);
+  if (!movedX && !movedY && peek.cmdX != null) return false;
   peek.anchorX = ax;
+  if (wantY != null) peek.cmdY = wantY;
   applyPeekPosition(0);
   if (peek.cmdX != null && performance.now() - (peek.followAt || 0) > 500) {
     peek.followAt = performance.now();
-    console.log('[peek] follow ax=' + Math.round(ax) + ' tx=' + peek.cmdX + ' ' + (peek.stage || ''));
+    console.log('[peek] follow ax=' + Math.round(ax) + ' tx=' + peek.cmdX + ' ty=' + (peek.cmdY == null ? '?' : peek.cmdY) + ' ' + (peek.stage || ''));
   }
   return true;
 }
@@ -1435,7 +1440,9 @@ function peekShape() {
   if (!r) return;
   peek.shapeOn = true;
   peek.shapeKey = Math.round(r.w) + 'x' + Math.round(r.h);
-  try { window.pet.shape({ cut: { x: r.x, y: r.y, w: r.w, h: r.h }, slack: 8 }); } catch (_) {}
+  const y0 = peek.cmdY != null ? peek.cmdY : Math.round(peekBounds().y);
+  if (peek.relY == null) peek.relY = Math.round(y0 - r.y);   // 记下「我比窗口顶边低多少」，之后上下跟着走
+  try { window.pet.shape({ cut: { x: r.x, y: r.y, w: r.w, h: r.h }, side: peek.side, slack: 8 }); } catch (_) {}
 }
 
 /* 藏身时的几何命中：露出来的头/手给一个圆形热区，不靠像素读回。
@@ -1509,7 +1516,10 @@ function peekServo(now) {
   // 姿态引起的小偏差由伺服纠正，1px 死区
   if (Math.abs(want - cur) > 1) {
     peek.cmdX = want;
-    try { window.pet.seatMove(want, Math.round(b.y), 0); } catch (_) {}
+    peek.servoAt = now;
+    // 我们自己动了 = 相对目标的裁剪位置变了，等这一轮稳下来要重量一次
+    if (peek.shapeOn) peek.shapeDirty = true;
+    try { window.pet.seatMove(want, Math.round(peek.cmdY != null ? peek.cmdY : b.y), 0); } catch (_) {}
   }
 }
 
@@ -1669,6 +1679,8 @@ function peekStart(anchor) {
   peek.shapeStage = '';
   peek.shapeDirty = false;
   peek.shapeReadyAt = 0;
+  peek.servoAt = 0;
+  peek.relY = null;
   peek.shapeKey = '';
   peek.shapeOn = false;
   peek.checked = false;
@@ -1764,20 +1776,22 @@ function updatePeek(dt, now) {
     if (seat.mode || panelOpen()) { peekStop('interrupt'); return; }
     syncPeekToTarget();
 
-    // 裁剪只在两种情况下算一次：姿态阶段变了（窗口相对目标挪了内缩量），或目标改了尺寸。
-    // 纯跟随（左右上下平移）不重算 —— 相对位置没变，重算只会越算越偏。
+    // 裁剪只在「姿态稳下来」之后量一次：阶段变了 / 我们自己被伺服挪过 / 目标改了尺寸。
+    // 纯跟随（左右上下一起平移）不重算 —— 相对位置没变，重算只会越算越偏。
     if (!peek.screen && peek.hwnd != null && peek.positioned && peek.stage !== 'in') {
       const r = seat.rects.find((x) => x.id === peek.hwnd);
       const sizeKey = r ? Math.round(r.w) + 'x' + Math.round(r.h) : '';
       if (peek.stage !== peek.shapeStage) {
         peek.shapeStage = peek.stage;
         peek.shapeDirty = true;
-        peek.shapeReadyAt = now + 340;      // 等窗口缓动落位再量
+        peek.shapeReadyAt = now + 380;      // 等姿态缓动 + 伺服落位
       } else if (sizeKey && sizeKey !== peek.shapeKey) {
         peek.shapeDirty = true;
-        peek.shapeReadyAt = now + 340;
+        peek.shapeReadyAt = now + 380;
       }
-      if (peek.shapeDirty && now >= (peek.shapeReadyAt || 0)) {
+      // 伺服还在拉扯（每 33ms 可能挪 1~2px）时不要量，量了就是量在中间态
+      const quiet = now - (peek.servoAt || 0) > 200;
+      if (peek.shapeDirty && quiet && now >= (peek.shapeReadyAt || 0)) {
         peek.shapeDirty = false;
         peekShape();
       }

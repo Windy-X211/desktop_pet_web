@@ -653,6 +653,7 @@ ipcMain.handle('win-rects', () => ({ t: rectCache.t, wins: rectCache.wins || [] 
  * 只有姿态变了（窗口相对目标挪了内缩量）或目标窗口改了尺寸，才重算一次。
  * 传 {} 或 cut=null = 恢复整窗。 */
 let shapeCut = null;
+let shapeSide = -1;            // -1 贴目标窗口左边缘（留左边），+1 贴右边缘（留右边）
 let shapeSlack = 8;
 let shapeLastRects = null;
 
@@ -660,20 +661,23 @@ function applyShapeNow() {
   if (!win || win.isDestroyed()) return null;
   const b = win.getBounds();
   const W = b.width, H = b.height;
-  let rects = [];
+  let rects = null;
   const cut = shapeCut;
   if (cut && cut.w > 0 && cut.h > 0) {
-    const L = Math.round(cut.x - b.x), R = Math.round(cut.x + cut.w - b.x);
-    const T = Math.round(cut.y - b.y), B = Math.round(cut.y + cut.h - b.y);
     const sl = Math.max(0, Math.round(shapeSlack));
-    const lw = Math.min(L + sl, W);
-    if (lw > 0) rects.push({ x: 0, y: 0, width: lw, height: H });
-    const rx = Math.max(0, R - sl);
-    if (rx < W) rects.push({ x: rx, y: 0, width: W - rx, height: H });
-    if (T > 0) rects.push({ x: 0, y: 0, width: W, height: Math.min(T, H) });
-    if (B < H) { const y = Math.max(0, B); rects.push({ x: 0, y, width: W, height: H - y }); }
+    // 只是一条竖带、整窗高度：不做上下横带。
+    // 做上下横带就会在身体中间横着切一刀（目标窗口比我们窗口矮时特别明显）。
+    if (shapeSide < 0) {
+      const L = Math.round(cut.x - b.x);
+      const w = Math.max(1, Math.min(L + sl, W));
+      rects = [{ x: 0, y: 0, width: w, height: H }];
+    } else {
+      const R = Math.round(cut.x + cut.w - b.x);
+      const x = Math.max(0, Math.min(R - sl, W - 1));
+      rects = [{ x, y: 0, width: W - x, height: H }];
+    }
   }
-  if (!rects.length) rects = [{ x: 0, y: 0, width: W, height: H }];
+  if (!rects || !rects.length) rects = [{ x: 0, y: 0, width: W, height: H }];
   shapeLastRects = rects;
   try { win.setShape(rects); } catch (e) { log('[shape] 失败 ' + e.message); return null; }
   return rects;
@@ -688,11 +692,12 @@ ipcMain.handle('shape', (_e, m) => {
     h: Math.max(0, Number(m.cut.h) || 0)
   } : null;
   if (m && Number.isFinite(Number(m.slack))) shapeSlack = Math.max(0, Number(m.slack));
+  if (m && Number.isFinite(Number(m.side))) shapeSide = Number(m.side) < 0 ? -1 : 1;
   if (!shapeCut) shapeLastRects = null;
   const rects = applyShapeNow();
   if (rects) {
     log('[shape] ' + (shapeCut
-      ? 'cut=' + [Math.round(shapeCut.x), Math.round(shapeCut.y), Math.round(shapeCut.w), Math.round(shapeCut.h)].join(',')
+      ? 'side=' + shapeSide + ' cut=' + [Math.round(shapeCut.x), Math.round(shapeCut.y), Math.round(shapeCut.w), Math.round(shapeCut.h)].join(',')
       : 'reset') + ' → ' + rects.map((q) => [q.x, q.y, q.width, q.height].join(',')).join(' | '));
   }
   return { ok: true, rects, bounds: win.getBounds() };
