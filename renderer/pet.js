@@ -1311,7 +1311,6 @@ const PEEK = {
   hideMs: [4500, 9000],// 藏多久冒一次头
   outMs: 1600,         // 露头停多久
   band: 56,            // 髋离边多少以内算「靠在边上」
-  outInset: 0.95       // 露头时头心挪到边线内侧多少
 };
 
 const peek = {
@@ -1324,6 +1323,13 @@ const peek = {
   w: 0,                // 整体权重
   gripW: 0,            // 手前伸抓边的权重 0..1
   headW: 0,            // 探头（前倾+扭脸）的权重 0..1
+  outW: 0,             // 探出身（比探头再多折一点）0..1
+  adj: { left: 0, right: 0 },   // 伺服角：把两只手拉到同一条竖线上
+  adjAt: 0,
+  adjSign: 1,
+  lastE: 0,
+  badCount: 0,
+  cmdX: null,          // 最近一次设定的窗口 x（伺服用它算误差，避免读到滞后的 bounds）
   stageAt: 0,
   nextAt: 0,
   nearFrom: 0,
@@ -1398,18 +1404,51 @@ function applyPeekPosition(ms) {
     const hp = boneScreen('hips');
     if (!hp) return;
     anchorPx = hp.x - inward * 0.80 * half;      // 髋退到边外 0.8 个半身宽
-  } else if (peek.stage === 'out') {
-    const hd = boneScreen('head');
-    if (!hd) return;
-    anchorPx = hd.x - inward * PEEK.outInset * half;
   } else {
+    // grip / peek / out 三个阶段都按双手定位：手一直压在边线上，露头只靠上身多折一点
     const l = boneScreen('leftHand'), r = boneScreen('rightHand');
     const hx = l && r ? (l.x + r.x) * 0.5 : (l || r || {}).x;
     if (hx == null) return;
-    anchorPx = hx - inward * 3;                  // 手压在线上
+    anchorPx = hx;
   }
-  const tx = peek.anchorX - anchorPx;
-  try { window.pet.seatMove(Math.round(tx), Math.round(ty), ms == null ? 320 : ms); } catch (_) {}
+  const tx = Math.round(peek.anchorX - anchorPx);
+  peek.cmdX = tx;
+  try { window.pet.seatMove(tx, Math.round(ty), ms == null ? 320 : ms); } catch (_) {}
+}
+
+/* 每帧伺服：把两只手「对齐成一条竖线」并压到边线上。
+ * 手的 x 由手臂摆角决定，而两条手臂的 raw 值在世界里的转动方向相反，
+ * 所以同时给两个 raw 加同一个增量，两只手就会一起往同一侧收 —— 差值会收敛。 */
+function peekServo(now) {
+  if (peek.stage !== 'grip' && peek.stage !== 'peek' && peek.stage !== 'out') return;
+  if (!peek.positioned) return;
+  const l = boneScreen('leftHand'), r = boneScreen('rightHand');
+  if (!l || !r) return;
+  if (now >= (peek.adjAt || 0)) {
+    peek.adjAt = now + 50;
+    const e = r.x - l.x;                       // >0：右手更靠屏内
+    // 方向自检：连续几拍误差还在变大，说明增益符号反了，翻一次并把伺服角归零重来
+    if (Math.abs(e) > Math.abs(peek.lastE || 0) + 0.2) peek.badCount = (peek.badCount || 0) + 1;
+    else peek.badCount = 0;
+    peek.lastE = e;
+    if (peek.badCount > 6) {
+      peek.adjSign = -(peek.adjSign || 1);
+      peek.adj.left = 0; peek.adj.right = 0; peek.badCount = 0;
+      console.log('[peek] 手对齐方向反了，翻转伺服符号');
+    }
+    if (Math.abs(e) > 0.4) {
+      const step = clamp(e * 0.3, -3.5, 3.5) * (peek.adjSign || 1);
+      peek.adj.left = clamp(peek.adj.left + step, -40, 40);
+      peek.adj.right = clamp(peek.adj.right + step, -40, 40);
+    }
+  }
+  const hx = (l.x + r.x) * 0.5;
+  const want = Math.round(peek.anchorX - hx);
+  const cur = peek.cmdX != null ? peek.cmdX : Math.round(peekBounds().x);
+  if (Math.abs(want - cur) > 0.8) {
+    peek.cmdX = want;
+    try { window.pet.seatMove(want, Math.round(peekBounds().y), 0); } catch (_) {}
+  }
 }
 
 /* 藏身姿势 = 「侧身躲在墙后 → 伸手抓边 → 探头」。
@@ -1421,19 +1460,26 @@ function peekPose() {
   const far = near === 'left' ? 'right' : 'left';
   const g = peek.gripW;      // 手前伸
   const hw = peek.headW;     // 探头
+  const ow = peek.outW || 0; // 探出身（比探头再多折一点，手不离线）
   const inward = -peek.side;
   // armRaise 内部：左臂按 +θ、右臂按 -θ 绕世界 Z 转；要让手都朝 +X，右臂要传负值
   const raise = (deg) => inward > 0 ? deg : -deg;
   const yawLook = peek.side < 0 ? -52 : 52;   // 侧脸转回来对着观众
+  // 逐帧伺服量（度）：把两只手拉到同一条竖线上，见 peekServo
+  const raw = { left: 0, right: 0 };
+  raw[near] = raise(102) * g;
+  raw[far] = raise(74) * g;
+  raw.left += peek.adj.left * g;
+  raw.right += peek.adj.right * g;
   return {
     bones: [
       ['leftUpperLeg', -3, 0, 0], ['rightUpperLeg', 2, 0, 0],
       ['leftLowerLeg', 7, 0, 0], ['rightLowerLeg', 4, 0, 0],
       ['leftFoot', 2, 0, 0], ['rightFoot', 1, 0, 0],
       // 探头：脊柱往屏内折，头再补一段，同时把脸扭回观众这边
-      ['spine', 17 * hw, 0, 0],
-      ['chest', 10 * hw, 0, 0],
-      ['upperChest', 4 * hw, 0, 0],
+      ['spine', 17 * hw + 10 * ow, 0, 0],
+      ['chest', 10 * hw + 6 * ow, 0, 0],
+      ['upperChest', 4 * hw + 2 * ow, 0, 0],
       ['neck', 2 * hw, yawLook * 0.35 * hw, 0],
       ['head', -3 * hw, yawLook * hw, 0],
       // 肘：近侧手稍直（抓得高），远侧手折得多一点（抓得低）
@@ -1441,8 +1487,8 @@ function peekPose() {
       [far + 'LowerArm', -38 * g, 0, 0]
     ],
     armSwing: 0,
-    // 近侧手臂摆到略高于水平，远侧略低于水平 —— 两个手掌心就在一条竖线上
-    armRaise: { [near]: raise(102) * g, [far]: raise(74) * g }
+    // 两只手都前伸，一高一低；左右差由伺服角抹平，连线就是一条竖线
+    armRaise: { left: raw.left, right: raw.right }
   };
 }
 
@@ -1457,6 +1503,14 @@ function peekStart(anchor) {
   peek.w = 0;
   peek.gripW = 0;
   peek.headW = 0;
+  peek.outW = 0;
+  peek.adj.left = 0;
+  peek.adj.right = 0;
+  peek.adjSign = 1;
+  peek.lastE = 0;
+  peek.badCount = 0;
+  peek.cmdX = null;
+  peek.positioned = false;
   peek.checked = false;
   peek.half = bodyHalfPx();                 // 半身宽必须在正面站姿下量，侧身之后量不准
   peek.yaw = (anchor.side < 0 ? 1 : -1) * Math.PI / 2;   // 侧身朝屏内
@@ -1478,6 +1532,11 @@ function peekStop(reason) {
   peek.w = 0;
   peek.gripW = 0;
   peek.headW = 0;
+  peek.outW = 0;
+  peek.adj.left = 0;
+  peek.adj.right = 0;
+  peek.cmdX = null;
+  peek.positioned = false;
   peek.stage = 'in';
   peek.nearFrom = 0;
   peek.cooldownUntil = Date.now() + 1200;
@@ -1515,7 +1574,12 @@ function peekProbe() {
     const p = boneScreen(bone);
     return p ? Math.round(b.x + p.x - peek.anchorX) : null;
   };
-  return { stage: peek.stage, head: rel('head'), leftHand: rel('leftHand'), rightHand: rel('rightHand'), hips: rel('hips') };
+  return {
+    stage: peek.stage,
+    head: rel('head'), leftHand: rel('leftHand'), rightHand: rel('rightHand'), hips: rel('hips'),
+    handDx: (rel('rightHand') != null && rel('leftHand') != null) ? rel('rightHand') - rel('leftHand') : null,
+    adj: { left: +(peek.adj.left || 0).toFixed(1), right: +(peek.adj.right || 0).toFixed(1), sign: peek.adjSign }
+  };
 }
 
 function updatePeek(dt, now) {
@@ -1532,11 +1596,15 @@ function updatePeek(dt, now) {
     if (seat.mode || panelOpen()) { peekStop('interrupt'); return; }
     syncPeekToTarget();
 
-    // 两段姿态权重：先伸手（gripW），再探头（headW）—— 顺序就是“躲进去 → 伸手抓边 → 探头”
+    // 三段姿态权重：先伸手（gripW）→ 再探头（headW）→ 探出身（outW）
     const gT = peek.stage === 'in' ? 0 : 1;
     const hT = peek.stage === 'peek' || peek.stage === 'out' ? 1 : 0;
+    const oT = peek.stage === 'out' ? 1 : 0;
     peek.gripW += (gT - peek.gripW) * Math.min(1, dt / 0.26);
     peek.headW += (hT - peek.headW) * Math.min(1, dt / 0.30);
+    peek.outW += (oT - peek.outW) * Math.min(1, dt / 0.35);
+
+    peekServo(now);                           // 把手对齐成竖线并压到边线上（grip 之后才生效）
 
     // 手臂伸到位之前不动窗口：这时按手定位量到的是还没抬起来的手
     if (peek.stage === 'grip' && peek.posAt && now >= peek.posAt) {
@@ -1556,6 +1624,7 @@ function updatePeek(dt, now) {
         }
       }
       peek.posAt = 0;
+      peek.positioned = true;
       applyPeekPosition(300);                 // 第二步：按双手把两只手压到边线上
     }
 
@@ -1572,7 +1641,6 @@ function updatePeek(dt, now) {
       } else if (peek.stage === 'peek') {
         peek.stage = 'out';
         peek.stageAt = now + PEEK.outMs;
-        applyPeekPosition(380);
         if (Math.random() < 0.35) say('……', 800);
         console.log('[peek] out');
       } else {
