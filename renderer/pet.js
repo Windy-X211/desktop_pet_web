@@ -811,7 +811,13 @@ async function startWalk(dir, meters) {
 /* 窗内位移：模型自己在窗口里平移，不再动整个窗口
  * —— 位移与姿态同一个渲染时钟，重影和抖动都不存在 */
 function applyWalkOffset() {
-  if (vrm) vrm.scene.position.x = walk.offset;
+  if (!vrm) return;
+  // 藏身时的探头位移（世界米）叠在走路位移上，两者不会同时用
+  if (!peek.on && peek.shift) {
+    peek.shift *= 0.88;
+    if (Math.abs(peek.shift) < 0.002) peek.shift = 0;
+  }
+  vrm.scene.position.x = walk.offset + (peek.on ? (peek.shift || 0) : 0);
 }
 
 function updateWalk(dt) {
@@ -1442,7 +1448,18 @@ function peekShape() {
   peek.shapeKey = Math.round(r.w) + 'x' + Math.round(r.h);
   const y0 = peek.cmdY != null ? peek.cmdY : Math.round(peekBounds().y);
   if (peek.relY == null) peek.relY = Math.round(y0 - r.y);   // 记下「我比窗口顶边低多少」，之后上下跟着走
-  try { window.pet.shape({ cut: { x: r.x, y: r.y, w: r.w, h: r.h }, side: peek.side, slack: 8 }); } catch (_) {}
+  try {
+    const p = window.pet.shape({ cut: { x: r.x, y: r.y, w: r.w, h: r.h }, side: peek.side, slack: 8 });
+    // 边线在窗口里的位置，必须用主进程裁剪时那同一份 bounds 算，
+    // 否则模型对齐的是旧坐标、裁剪用的是新坐标，就是「裁剪位置不准」的来源
+    if (p && typeof p.then === 'function') {
+      p.then((res) => {
+        if (!res || !res.ok || !res.bounds || !peek.on || peek.screen !== false) return;
+        peek.edgeLocal = peek.anchorX - res.bounds.x;
+        console.log('[peek] edgeLocal=' + Math.round(peek.edgeLocal));
+      }).catch(() => {});
+    }
+  } catch (_) {}
 }
 
 /* 藏身时的几何命中：露出来的头/手给一个圆形热区，不靠像素读回。
@@ -1521,6 +1538,29 @@ function peekServo(now) {
     if (peek.shapeOn) peek.shapeDirty = true;
     try { window.pet.seatMove(want, Math.round(peek.cmdY != null ? peek.cmdY : b.y), 0); } catch (_) {}
   }
+}
+
+/* ---- 窗口边藏身：探头不再挪窗口，改成在窗口里横移模型 ----
+ * 窗口只在 grip 定位时落位一次，之后只跟目标窗口一起平移；
+ * 裁剪区相对窗口是死的，所以全程不需要重算，也就不会「越算越偏」。
+ * 判据用窗口内坐标（edgeLocal 来自主进程裁剪时用的同一份 bounds），
+ * 与窗口当前在哪完全无关，所以窗口怎么动都不会带偏。 */
+function peekHeadInsetM() {
+  if (peek.stage === 'in') return -0.22;      // 负 = 缩到窗口内侧，被裁掉
+  if (peek.stage === 'out') return 0.26;      // 探出去更多
+  return 0.15;                                // grip / peek
+}
+
+function peekWorldShift() {
+  if (peek.screen !== false) return;
+  if (peek.edgeLocal == null) return;
+  if (!peek.lockAt || performance.now() < peek.lockAt) return;
+  const hd = boneScreen('head');
+  if (!hd) return;
+  const ppm = pxPerMeterNow() || 260;
+  const want = peek.edgeLocal + peekInward() * peekHeadInsetM() * ppm;
+  const errM = (want - hd.x) / ppm;
+  peek.shift = Math.max(-0.75, Math.min(0.75, (peek.shift || 0) + errM * 0.32));
 }
 
 /* ---- 抓边的手：直接把两只手 IK 到边线上 ----
@@ -1682,6 +1722,9 @@ function peekStart(anchor) {
   peek.shapeSize = '';
   peek.servoAt = 0;
   peek.relY = null;
+  peek.shift = 0;                           // 窗口内的横移量（米）
+  peek.edgeLocal = null;                    // 边线在窗口里的 x（来自裁剪时那份 bounds）
+  peek.lockAt = 0;
   peek.shapeKey = '';
   peek.shapeOn = false;
   peek.checked = false;
@@ -1788,10 +1831,9 @@ function updatePeek(dt, now) {
     if (!peek.screen && peek.hwnd != null && peek.positioned && peek.stage !== 'in') {
       const r = seat.rects.find((x) => x.id === peek.hwnd);
       const sizeKey = r ? Math.round(r.w) + 'x' + Math.round(r.h) : '';
-      if (peek.stage !== peek.shapeStage) {
-        peek.shapeStage = peek.stage;
-        peek.shapeDirty = true;
-        peek.shapeReadyAt = now + 380;      // 等姿态缓动 + 伺服落位
+      if (!peek.shapeOn) {
+        peek.shapeDirty = true;             // 一次藏身只量一次
+        peek.shapeReadyAt = now + 380;
       } else if (sizeKey && sizeKey !== peek.shapeSize) {
         peek.shapeSize = sizeKey;           // 记「已经看到了哪个尺寸」，别每帧重排计时器
         peek.shapeDirty = true;
@@ -1799,7 +1841,9 @@ function updatePeek(dt, now) {
       }
       // 伺服还在拉扯（每 33ms 可能挪 1~2px）时不要量，量了就是量在中间态
       const quiet = now - (peek.servoAt || 0) > 200;
-      if (peek.shapeDirty && quiet && now >= (peek.shapeReadyAt || 0)) {
+      // 定位那一下还在缓动时不能量：量在中间态，边线坐标就永远是错的
+      const settled = now >= (peek.lockAt || 0);
+      if (peek.shapeDirty && quiet && settled && now >= (peek.shapeReadyAt || 0)) {
         peek.shapeDirty = false;
         peekShape();
       }
@@ -1813,13 +1857,15 @@ function updatePeek(dt, now) {
     peek.headW += (hT - peek.headW) * Math.min(1, dt / 0.30);
     peek.outW += (oT - peek.outW) * Math.min(1, dt / 0.35);
 
-    peekServo(now);                           // 把头钉在边线内侧（grip 之后才生效）
+    if (peek.screen) peekServo(now);          // 屏幕边缘没有裁剪区，仍旧靠挪窗口
+    else peekWorldShift();                    // 窗口边缘：窗口不动，模型自己横移
 
     // 手伸到位之前不动窗口：这时手还没伸出来，按头定位会把身子提前拖进来
     if (peek.stage === 'grip' && peek.posAt && now >= peek.posAt) {
       peek.posAt = 0;
       peek.positioned = true;
-      applyPeekPosition(300);                 // 第二步：按头把脑袋挪到边线内侧
+      applyPeekPosition(300);                 // 只此一次：按头把脑袋挪到边线内侧
+      peek.lockAt = now + 340;                // 等窗口停稳再开始推模型
     }
 
     if (now >= peek.stageAt) {
@@ -1840,7 +1886,7 @@ function updatePeek(dt, now) {
       } else {
         peek.stage = 'peek';
         peek.stageAt = now + PEEK.hideMs[0] + Math.random() * (PEEK.hideMs[1] - PEEK.hideMs[0]);
-        applyPeekPosition(320);
+        if (peek.screen) applyPeekPosition(320);   // 屏幕边缘：探出去还是要挪窗口
         console.log('[peek] peek');
       }
     }
@@ -2691,6 +2737,7 @@ function loop(now) {
     updateFacing(dt);
     updateSeat(dt, now);
     updatePeek(dt, now);
+    applyWalkOffset();                 // 走路/藏身共用的模型横移，每帧都要落到 vrm.scene 上
     if (state.life !== false) {
       const life = composeLife(dt);
       applyLife(life, blink);
