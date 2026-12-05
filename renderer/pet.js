@@ -1404,7 +1404,7 @@ function syncPeekToTarget() {
 function applyPeekPosition(ms) {
   const b = peekBounds();
   if (!b) return;
-  const inward = -peek.side;
+  const inward = peekInward();
   const ty = b.y;
   const ppm = pxPerMeterNow() || 260;
   let anchorPx;
@@ -1431,7 +1431,7 @@ function peekServo(now) {
   const b = peekBounds();
   const hd = boneScreen('head');
   if (!b || !hd) return;
-  const inward = -peek.side;
+  const inward = peekInward();
   const inset = peekInsetM() * (pxPerMeterNow() || 260);
   const want = Math.round(peek.anchorX - (hd.x - inward * inset));
   const cur = peek.cmdX != null ? peek.cmdX : Math.round(b.x);
@@ -1451,6 +1451,14 @@ function boneWorld(k) {
   if (!n) return null;
   n.updateWorldMatrix(true, false);
   return n.getWorldPosition(new THREE.Vector3());
+}
+
+/* 探头方向（+1 = 头往 +X 露）：两种边缘是反的 ——
+ *   屏幕边缘：窗口外面就是屏幕外，身体挪出去会被真裁掉，所以「身子在屏外、头往屏内探」
+ *   窗口边缘：没有任何东西能挡住我们，身体压在窗口内侧、头往窗口外的空地探，才像「躲在窗口后面」
+ */
+function peekInward() {
+  return (peek.screen === false ? peek.side : -peek.side);
 }
 
 /* 头心离边线的距离（米）。不用「半身宽」换算：这个模型两肩骨离得很近，
@@ -1503,7 +1511,7 @@ function peekArms(w) {
   if (!hw || !nw || !cw) return;
   const ppm = pxPerMeterNow();
   if (ppm < 20) return;
-  const inward = -peek.side;
+  const inward = peekInward();
   const insetM = peekInsetM();                        // 头心到边线的距离（米）
   const x = hw.x - inward * insetM;                   // 边线
   const upY = nw.y - 0.08;                            // 上手：下巴下方一点
@@ -1532,7 +1540,7 @@ function peekArms(w) {
  * 手不在这里摆 —— 由 peekArms 的 IK 直接打到边线上，一上一下、都在身体前面，
  * 因此不会出现「手高过头」或两只手前后错开。 */
 function peekPose() {
-  const inward = -peek.side;
+  const inward = peekInward();
   const hw = peek.headW;          // 探头
   const ow = peek.outW || 0;      // 再探出去一点
   // 绕 Z：负值 = 往 +X 倒。倾角由髋部起手（46% 在髋），实测这样
