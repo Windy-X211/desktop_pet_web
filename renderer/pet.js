@@ -118,6 +118,9 @@ const DEFAULT_SETTINGS = {
   windowSit: true,
   edgeHang: true,
   lieWhileSit: false,
+  seatLiftPx: 0,      // 坐高微调（px，正数=坐更高），菜单里 ±6 调
+  peekEdges: true,    // 靠边站久了会藏起来露头
+  peekWindowEdge: true, // 窗口左右边框也能贴
   model: ''
 };
 let settings = { ...DEFAULT_SETTINGS };
@@ -558,7 +561,7 @@ function walkMaxOffset() {
 }
 
 async function startWalk(dir, meters) {
-  if (seat.mode) return null;
+  if (seat.mode || peek.on) return null;
   if (!state.ready) return null;
   resetOrbit();          // 走动时视角先归位，看的是标准侧身
   const token = ++walk.token;
@@ -620,7 +623,7 @@ function updateWalk(dt) {
   }
 
   if (settings.walk === false || walk.enabled === false) return;
-  if (seat.mode) return;   // 坐着不迈步
+  if (seat.mode || peek.on) return;   // 坐着 / 贴着边不迈步
   if (!state.ready || dragging || panelOpen()) return;
   walk.nextAt -= dt;
   if (walk.nextAt <= 0) {
@@ -791,15 +794,17 @@ let traceBuf = null;
  * 姿态是 normalized 骨骼上的加法层，权重独立，坐上去期间走路与待机动作被压住。
  */
 const SEAT = {
-  probePx: 72,        // 脚底到目标上边缘的默认探测半径
+  probePx: 72,        // 脚底到窗口上边缘的探测半径
   bandUp: 200,        // 脚在边沿上方多少以内算「靠近」（约 0.55m，宽松）
   bandDown: 80,       // 脚在边沿下方多少以内也算（落在窗口里一点没关系）
+  barBandUp: 90,      // 任务栏用「髋」当探针：髋在栏上方多少以内才算靠近
+  barBandDown: 26,    // 髋已经压到栏下一点也认
   edgePx: 24,         // 屏幕左右边缘吸附距离
   holdMs: 400,        // 拖拽时按住的判定（松手时用于「粘住」）
   dragSnapMs: 220,    // 拖拽中在带内稳住这么久就自动吸附，不用松手
   autoHoldMs: 800,    // 没拖拽时，脚停在边缘附近多久自己坐下
   cooldownMs: 300,    // 脱开冷却
-  liftM: 0.10,        // 髋骨比坐面高多少（米）
+  liftM: 0.05,        // 髋骨比坐面高多少（米）—— 髋骨在骨盆中心，臀底大约在它下面 5cm
   lieLiftM: 0.13,     // 躺姿时身体中线比边沿高多少
   lieAfterMs: 60000
 };
@@ -901,15 +906,22 @@ function findSeatCandidate(band) {
   if (seat.debug) seat.debug.nearest = best ? best.dist : seat.debug.nearest;
   if (best) return best;
 
+  /* 任务栏单独用「髋」当探针：脚伸出去老远就先吸附，人是还没走过去就坐下了。
+     髋进到栏上方 90px 内（或已经压在栏上 26px）才算到位。 */
   const barY = area.y + area.height;
-  const db = sy - barY;
-  if (db >= -up && db <= down && sx > area.x && sx < area.x + area.width) {
-    return { mode: 'taskbar', target: { x: area.x, y: barY, w: area.width, h: 0 }, edgeX: clamp(sx, area.x + 48, area.x + area.width - 48), edgeY: barY, dist: Math.round(db) };
+  const hip = boneScreen('hips');
+  if (hip) {
+    const hx = b.x + hip.x;
+    const hy = b.y + hip.y + 0.05 * pxPerMeter();   // 髋骨 → 臀底
+    const db = hy - barY;
+    if (db >= -SEAT.barBandUp && db <= SEAT.barBandDown && hx > area.x && hx < area.x + area.width) {
+      return { mode: 'taskbar', target: { x: area.x, y: barY, w: area.width, h: 0 }, edgeX: clamp(hx, area.x + 48, area.x + area.width - 48), edgeY: barY, dist: Math.round(db) };
+    }
   }
 
   if (settings.edgeHang !== false) {
-    const hip = boneScreen('hips') || f;
-    const hx = b.x + hip.x;
+    const hip2 = hip || f;
+    const hx = b.x + hip2.x;
     if (hx - area.x <= SEAT.edgePx) return { mode: 'edgeL', target: { x: area.x, y: area.y, w: 0, h: area.height }, edgeX: area.x, edgeY: area.y, dist: 0 };
     if (area.x + area.width - hx <= SEAT.edgePx) return { mode: 'edgeR', target: { x: area.x + area.width, y: area.y, w: 0, h: area.height }, edgeX: area.x + area.width, edgeY: area.y, dist: 0 };
   }
@@ -970,6 +982,7 @@ function applySeatPosition(ms) {
   const h = boneScreen(seat.mode === 'edgeL' ? 'rightHand' : seat.mode === 'edgeR' ? 'leftHand' : 'hips');
   if (!b || !h || !seat.edge) return;
   const ppm = pxPerMeter();
+  const liftPx = SEAT.liftM * ppm + (Number(settings.seatLiftPx) || 0);   // 正数 = 坐得更高
   let tx, ty;
   if (onEdge) {
     tx = seat.edge.x - h.x;          // 抬起的那只手钉在屏幕边缘上
@@ -979,7 +992,7 @@ function applySeatPosition(ms) {
     ty = (seat.edge.y - SEAT.lieLiftM * ppm) - h.y;
   } else {
     tx = seat.edge.x - h.x;
-    ty = (seat.edge.y - SEAT.liftM * ppm) - h.y;
+    ty = (seat.edge.y - liftPx) - h.y;
   }
   try {
     // 跟随（ms=0）必须直给；真正的落座才用缓动，距离越远过渡越久
@@ -1072,10 +1085,188 @@ if (typeof window.pet?.onWinRects === 'function') {
   });
 }
 
+/* ============================ 贴边藏身 / 露头 / 抓边 ============================
+ * 屏幕左右边缘是真能藏的：把身子挪到屏外，只留一只手抓着边、半个脑袋露着，
+ * 过一会儿冒头（露头），再缩回去。窗口左右边框只能「贴」——我们是覆盖层，
+ * 挡不住别的窗口，所以做成贴着边框抓握、朝窗口里探头。
+ * 定位锚点同样用髋，位移一律直给（peek 的位移量小，缓动只会显得黏）。
+ */
+const PEEK = {
+  idleMs: 2200,        // 靠在边上站这么久才开始藏
+  hideMs: [4500, 9000],// 藏多久冒一次头
+  outMs: 1600,         // 露头停多久
+  band: 56,            // 髋离边多少以内算「靠在边上」
+  hideGap: 0.75,       // 藏起来时髋越过边线几「半身宽」（0.75≈大半个身子在边外，手和半个头还露着）
+  outGap: 0.30         // 露头时髋回到边线内侧几「半身宽」
+};
+
+const peek = {
+  on: false,
+  phase: 'hide',       // 'hide' | 'out'
+  side: -1,            // -1 左、+1 右
+  anchorX: 0,
+  screen: true,        // true=屏幕边缘（能真藏），false=窗口边框（只能贴）
+  hwnd: null,
+  w: 0,
+  nextAt: 0,
+  nearFrom: 0,
+  cooldownUntil: 0,
+  debug: null
+};
+
+/* 半身宽（px）：拿两肩的投影距离估，估不出来给个 110 */
+function bodyHalfPx() {
+  const l = boneScreen('leftShoulder'), r = boneScreen('rightShoulder');
+  const d = l && r ? Math.abs(l.x - r.x) : 0;
+  return d > 10 ? d * 0.75 : 110;
+}
+
+function findPeekAnchor() {
+  const b = seat.bounds, area = seat.area, hip = boneScreen('hips');
+  if (!b || !area || !hip) return null;
+  const hx = b.x + hip.x;
+  const top = b.y, bottom = b.y + window.innerHeight;
+  if (hx - area.x <= PEEK.band) return { side: -1, anchorX: area.x, screen: true, hwnd: null, dist: Math.round(hx - area.x) };
+  if (area.x + area.width - hx <= PEEK.band) return { side: 1, anchorX: area.x + area.width, screen: true, hwnd: null, dist: Math.round(area.x + area.width - hx) };
+  if (settings.peekWindowEdge === false) return null;
+  let best = null, bestD = PEEK.band;
+  for (const r of seat.rects) {
+    if (bottom < r.y + 40 || top > r.y + r.h - 40) continue;   // 竖直方向要有交叠，否则是「脚下的窗口」
+    const dL = Math.abs(hx - r.x);
+    if (dL < bestD) { bestD = dL; best = { side: -1, anchorX: r.x, screen: false, hwnd: r.id != null ? r.id : null, dist: Math.round(dL) }; }
+    const dR = Math.abs(hx - (r.x + r.w));
+    if (dR < bestD) { bestD = dR; best = { side: 1, anchorX: r.x + r.w, screen: false, hwnd: r.id != null ? r.id : null, dist: Math.round(dR) }; }
+  }
+  return best;
+}
+
+/* 贴着窗口时锚点要跟着窗口跑（和坐着跟随同一套） */
+function syncPeekToTarget() {
+  if (!peek.on || peek.screen || peek.hwnd == null) return;
+  const r = seat.rects.find((x) => x.id === peek.hwnd);
+  if (!r) return;
+  const ax = peek.side > 0 ? r.x + r.w : r.x;
+  if (Math.abs(ax - peek.anchorX) > 0.5) { peek.anchorX = ax; applyPeekPosition(0); }
+}
+
+function applyPeekPosition(ms) {
+  const b = seat.bounds;
+  const hip = boneScreen('hips');
+  if (!b || !hip) return;
+  const half = bodyHalfPx();
+  // side=-1 是左边缘：往边外挪 = hipX 更小；所以 hide 取正 gap、out 取负 gap
+  const gap = peek.phase === 'out' ? -PEEK.outGap : PEEK.hideGap * (peek.screen ? 1 : 0.55);
+  const hipX = peek.anchorX + peek.side * gap * half;
+  const tx = hipX - hip.x;
+  try { window.pet.seatMove(Math.round(tx), Math.round(b.y), ms == null ? 160 : ms); } catch (_) {}
+}
+
+function peekPose() {
+  // 屏幕左边那只手是模型的右手（面朝观众），所以抓边手 = 靠边那一侧的反手
+  const near = peek.side < 0 ? 'right' : 'left';
+  const far = near === 'left' ? 'right' : 'left';
+  const out = peek.phase === 'out';
+  const yaw = -peek.side * (out ? 16 : 26);     // 朝屏幕内侧看
+  return {
+    bones: [
+      ['leftUpperLeg', -6, 0, 0], ['rightUpperLeg', -3, 0, 0],
+      ['leftLowerLeg', 20, 0, 0], ['rightLowerLeg', 12, 0, 0],
+      ['leftFoot', 8, 0, 0], ['rightFoot', 5, 0, 0],
+      ['spine', 2, 0, peek.side * -4], ['chest', 1, 0, peek.side * -2],
+      ['neck', out ? 3 : -2, yaw * 0.35, 0],
+      ['head', out ? 5 : -2, yaw, peek.side * 3]
+    ],
+    armSwing: 0,
+    armRaise: { [near]: out ? 132 : 150, [far]: out ? 24 : 4 }
+  };
+}
+
+function peekStart(anchor) {
+  if (Date.now() < peek.cooldownUntil) return false;
+  peek.on = true;
+  peek.phase = 'hide';
+  peek.side = anchor.side;
+  peek.anchorX = anchor.anchorX;
+  peek.screen = anchor.screen;
+  peek.hwnd = anchor.hwnd;
+  peek.w = 0;
+  peek.nextAt = performance.now() + PEEK.hideMs[0] + Math.random() * (PEEK.hideMs[1] - PEEK.hideMs[0]);
+  peek.nearFrom = 0;
+  stopWalk();
+  if (brain.current) { brain.current = null; brain.fading.length = 0; }
+  applyPeekPosition();
+  console.log('[peek] hide side=' + anchor.side + ' screen=' + anchor.screen);
+  return true;
+}
+
+function peekStop(reason) {
+  if (!peek.on) return;
+  console.log('[peek] stop (' + (reason || '') + ')');
+  peek.on = false;
+  peek.w = 0;
+  peek.nearFrom = 0;
+  peek.cooldownUntil = Date.now() + 1200;
+}
+
+function peekToggle() {
+  if (peek.on) { peekStop('menu'); peekCooldownClear(); return 'stop'; }
+  refreshSeatGeom();
+  let a = findPeekAnchor();
+  // 不在边上就往最近的屏幕边靠拢：直接按比例算一个，别让用户先把人拖过去
+  if (!a) {
+    const b = seat.bounds, area = seat.area;
+    if (!b || !area) return 'none';
+    const mid = b.x + window.innerWidth / 2;
+    const toL = mid - area.x, toR = area.x + area.width - mid;
+    a = toL <= toR ? { side: -1, anchorX: area.x, screen: true, hwnd: null } : { side: 1, anchorX: area.x + area.width, screen: true, hwnd: null };
+  }
+  if (seat.mode) seatStand('peek');
+  peekCooldownClear();
+  peekStart(a);
+  return 'hide';
+}
+
+function peekCooldownClear() { peek.cooldownUntil = 0; }
+
+function updatePeek(dt, now) {
+  const on = settings.peekEdges !== false;
+  if (!on) { if (peek.on) peekStop('off'); peek.w = 0; return; }
+
+  const tgt = peek.on ? 1 : 0;
+  peek.w += (tgt - peek.w) * Math.min(1, dt / 0.20);
+  if (Math.abs(tgt - peek.w) < 0.005) peek.w = tgt;
+  if (!on) return;
+
+  if (peek.on) {
+    // 拖拽 / 坐上别的地方 / 打开面板：立刻出来
+    if (dragging || seat.mode || panelOpen()) { peekStop('interrupt'); return; }
+    syncPeekToTarget();
+    if (now >= peek.nextAt) {
+      peek.phase = peek.phase === 'out' ? 'hide' : 'out';
+      peek.nextAt = now + (peek.phase === 'out'
+        ? PEEK.outMs
+        : PEEK.hideMs[0] + Math.random() * (PEEK.hideMs[1] - PEEK.hideMs[0]));
+      applyPeekPosition();
+      if (peek.phase === 'out' && Math.random() < 0.35) say('……', 800);
+      console.log('[peek] ' + peek.phase);
+    }
+    return;
+  }
+
+  // 没在藏：靠在边上站一会儿就自己藏起来
+  if (dragging || seat.mode || panelOpen() || walk.on) { peek.nearFrom = 0; return; }
+  const a = findPeekAnchor();
+  peek.debug = a;
+  if (!a) { peek.nearFrom = 0; return; }
+  if (!peek.nearFrom) peek.nearFrom = now;
+  else if (now - peek.nearFrom >= PEEK.idleMs) { peek.nearFrom = 0; peekStart(a); }
+}
+
 /* 右键菜单 / 桥命令的兜底入口：附近找不到就直接说，找得到就坐 */
 function seatTry(force) {
   if (!state.ready) return 'not-ready';
   if (seat.mode) { seatStand('menu'); return 'stand'; }
+  if (peek.on) peekStop('sit');
   refreshSeatGeom();
   const c = findSeatCandidate(force ? 340 : undefined);
   if (!c) { say('这附近没有可以坐的地方', 1600); return 'none'; }
@@ -1118,6 +1309,9 @@ function updateSeat(dt, now) {
     }
     return;
   }
+
+  // 贴在边上藏着的时候别再判定坐，否则会自己坐下把「藏身」打断
+  if (peek.on) { seat.candidate = null; seat.holdFrom = 0; seat.autoFrom = 0; return; }
 
   if (dragging && Date.now() >= seat.cooldownUntil) {
     seat.candidate = findSeatCandidate();
@@ -1252,7 +1446,7 @@ function composeLife(dt) {
     const curDef = ACTIONS[brain.current.name];
     if (curDef && brain.current.t >= curDef.dur) brain.current = null;
   }
-  if (!brain.current && brain.nextAt <= 0 && settings.idleInterval > 0 && !seat.mode) {
+  if (!brain.current && brain.nextAt <= 0 && settings.idleInterval > 0 && !seat.mode && !peek.on) {
     startAction(pickIdleAction());
     brain.nextAt = settings.idleInterval * (0.65 + Math.random() * 0.7);
   }
@@ -1343,6 +1537,14 @@ function composeLife(dt) {
     armSwing.right += sp.armSwing * seat.w;
     armRaise.left += sp.armRaise.left * seat.w;
     armRaise.right += sp.armRaise.right * seat.w;
+  }
+
+  /* 9) 贴边藏身 / 抓边：和坐姿互斥（坐上去时 peek 会自己停） */
+  if (peek.w > 0.001) {
+    const pp = peekPose();
+    for (const [bone, x, y, z] of pp.bones) add(bone, x, y, z, peek.w);
+    armRaise.left += pp.armRaise.left * peek.w;
+    armRaise.right += pp.armRaise.right * peek.w;
   }
 
   return { pose, armSwing, armRaise, morphs };
@@ -1885,6 +2087,7 @@ function loop(now) {
     updateWalk(dt);
     updateFacing(dt);
     updateSeat(dt, now);
+    updatePeek(dt, now);
     if (state.life !== false) {
       const life = composeLife(dt);
       applyLife(life, blink);
@@ -2091,6 +2294,7 @@ window.addEventListener('mousedown', (e) => {
   // 被抓住就停下脚步
   stopWalk();
   if (seat.mode) seatStand('drag');   // 坐着的状态一拖就下来，别拖着坐姿跑
+  if (peek.on) peekStop('drag');
   seat.holdFrom = 0;
   dragging = true;
   dragMoved = 0;
@@ -2165,6 +2369,14 @@ ctxmenu.addEventListener('click', (e) => {
   else if (act === 'settings') togglePanel();
   else if (act === 'view') { resetView(); say('视角已重置', 1200); }
   else if (act === 'sit') seatTry(true);
+  else if (act === 'peek') peekToggle();
+  else if (act === 'lift-up' || act === 'lift-down') {
+    const d = act === 'lift-up' ? 6 : -6;
+    settings.seatLiftPx = clamp((Number(settings.seatLiftPx) || 0) + d, -60, 60);
+    window.pet.saveSettings({ ...settings });
+    if (seat.mode) applySeatPosition(0);
+    say((settings.seatLiftPx >= 0 ? '+' : '−') + Math.abs(settings.seatLiftPx) + 'px', 900);
+  }
   else if (act === 'quit') window.pet.quit();
 });
 
@@ -2314,6 +2526,8 @@ const ui = {
   sit: document.getElementById('s-sit'),
   hang: document.getElementById('s-hang'),
   lie: document.getElementById('s-lie'),
+  peek: document.getElementById('s-peek'),
+  peekwin: document.getElementById('s-peekwin'),
   model: document.getElementById('s-model')
 };
 const labels = {
@@ -2347,6 +2561,8 @@ function syncUi() {
   if (ui.sit) ui.sit.checked = settings.windowSit !== false;
   if (ui.hang) ui.hang.checked = settings.edgeHang !== false;
   if (ui.lie) ui.lie.checked = settings.lieWhileSit === true;
+  if (ui.peek) ui.peek.checked = settings.peekEdges !== false;
+  if (ui.peekwin) ui.peekwin.checked = settings.peekWindowEdge !== false;
   ui.model.value = settings.model || '';
   setScaleLabel(wheelScale);
   labels.idle.textContent = settings.idleInterval + 's';
@@ -2381,6 +2597,8 @@ document.getElementById('b-apply').addEventListener('click', async () => {
   if (ui.sit) settings.windowSit = ui.sit.checked;
   if (ui.hang) settings.edgeHang = ui.hang.checked;
   if (ui.lie) settings.lieWhileSit = ui.lie.checked;
+  if (ui.peek) settings.peekEdges = ui.peek.checked;
+  if (ui.peekwin) settings.peekWindowEdge = ui.peekwin.checked;
   const modelChanged = ui.model.value && ui.model.value !== settings.model;
   settings.model = ui.model.value || settings.model;
   await window.pet.saveSettings({ ...settings, model: settings.model });
@@ -3093,8 +3311,21 @@ window.pet.onCommand(async (msg) => {
           hwnd: seat.hwnd, rel: seat.rel,
           bounds: seat.bounds, area: seat.area, rects: seat.rects.length,
           candidate: seat.candidate ? { mode: seat.candidate.mode, dist: seat.candidate.dist } : null,
-          debug: seat.debug
+          debug: seat.debug,
+          liftPx: Number(settings.seatLiftPx) || 0,
+          peek: { on: peek.on, phase: peek.phase, side: peek.side, screen: peek.screen, anchorX: peek.anchorX, w: +peek.w.toFixed(2), anchor: peek.debug }
         });
+      case 'peek.toggle':
+        return reply(true, { result: peekToggle() });
+      case 'peek.stop':
+        peekStop('cmd');
+        return reply(true, { ok: true });
+      case 'seat.lift': {
+        settings.seatLiftPx = clamp(Number(msg.px) || 0, -60, 60);
+        window.pet.saveSettings({ ...settings });
+        if (seat.mode) applySeatPosition(0);
+        return reply(true, { liftPx: settings.seatLiftPx });
+      }
       case 'seat.try':
         return reply(true, { result: seatTry(true) });
       case 'seat.stand':
@@ -3114,7 +3345,10 @@ window.pet.onCommand(async (msg) => {
           walk: !!(patch.walk ?? settings.walk),
           windowSit: !!(patch.windowSit ?? settings.windowSit),
           edgeHang: !!(patch.edgeHang ?? settings.edgeHang),
-          lieWhileSit: !!(patch.lieWhileSit ?? settings.lieWhileSit)
+          lieWhileSit: !!(patch.lieWhileSit ?? settings.lieWhileSit),
+          seatLiftPx: Number(patch.seatLiftPx ?? settings.seatLiftPx) || 0,
+          peekEdges: !!(patch.peekEdges ?? settings.peekEdges),
+          peekWindowEdge: !!(patch.peekWindowEdge ?? settings.peekWindowEdge)
         });
         wheelScale = settings.scale;
         applyZoom(settings.scale);

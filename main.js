@@ -708,7 +708,10 @@ async function handle(cmd) {
     case 'anim.stop':
     case 'seat.state':
     case 'seat.try':
-    case 'seat.stand': {
+    case 'seat.stand':
+    case 'seat.lift':
+    case 'peek.toggle':
+    case 'peek.stop': {
       const r = await callRenderer(cmd);
       return wrap(r.ok, r.result, r.error);
     }
