@@ -747,6 +747,7 @@ function hwndString() {
  * 两边就是互等死锁（表现就是 exit null、超时被 kill）。所以一律异步 spawn。 */
 let rgnBusy = false;
 let rgnPending = null;
+let shapeBot = null;      // 模型最下沿（窗口内局部 y），null = 不知道
 
 /* ---------------- 窗口位置缓存 ----------------
  * win.setPosition 是「投递给 UI 线程」的，紧接着调 getBounds() 往往还拿到旧值
@@ -847,11 +848,13 @@ function applyShapeNow() {
       const x = Math.max(0, Math.min(r - sl, W - 1));
       rects.push({ x, y: 0, width: W - x, height: H });
     }
-    // 2) 第二条裁剪线：目标窗口【下边缘】以下不归它管，就不该被裁掉 ——
-    //    模型藏在窗口右下角时，腿会垂到窗口下面，那块必须露出来。
-    //    只补下边缘（上边缘保持整高竖带，不动原来的行为），
-    //    横向仍限制在目标窗口的范围内，绝不往窗口另一侧再长出一条「影子」。
-    if (r - l > 0 && bo < H) rects.push({ x: l, y: bo, width: r - l, height: H - bo });
+    // 2) 第二条裁剪线：只在「模型真的垂到目标窗口下边缘以下」时才加 ——
+    //    bot 是模型最下沿（窗口内局部坐标）。人整个在窗口上方时加横线纯属多余，
+    //    还会把身子横切一刀；没给 bot（老调用/诊断）同样按「不加」处理。
+    const bot = shapeBot == null ? null : Math.round(shapeBot);
+    if (r - l > 0 && bo < H && bot != null && bot > bo + 2) {
+      rects.push({ x: l, y: bo, width: r - l, height: H - bo });
+    }
   }
   if (!rects || !rects.length) rects = [{ x: 0, y: 0, width: W, height: H }];
   shapeLastRects = rects;
@@ -870,11 +873,13 @@ ipcMain.handle('shape', (_e, m) => {
   } : null;
   if (m && Number.isFinite(Number(m.slack))) shapeSlack = Math.max(0, Number(m.slack));
   if (m && Number.isFinite(Number(m.side))) shapeSide = Number(m.side) < 0 ? -1 : 1;
-  if (!shapeCut) shapeLastRects = null;
+  // 模型最下沿（窗口内局部坐标）：有没有、多少，决定要不要加那条水平裁剪线
+  shapeBot = m && Number.isFinite(Number(m.bot)) ? Number(m.bot) : null;
+  if (!shapeCut) { shapeLastRects = null; shapeBot = null; }
   const rects = applyShapeNow();
   if (rects) {
     log('[shape] ' + (shapeCut
-      ? 'side=' + shapeSide + ' cut=' + [Math.round(shapeCut.x), Math.round(shapeCut.y), Math.round(shapeCut.w), Math.round(shapeCut.h)].join(',')
+      ? 'side=' + shapeSide + ' cut=' + [Math.round(shapeCut.x), Math.round(shapeCut.y), Math.round(shapeCut.w), Math.round(shapeCut.h)].join(',') + ' bot=' + shapeBot
       : 'reset') + ' → ' + rects.map((q) => [q.x, q.y, q.width, q.height].join(',')).join(' | '));
   }
   return { ok: true, rects, bounds: curBounds(), cut: shapeCut };

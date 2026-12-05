@@ -1464,9 +1464,15 @@ function findPeekAnchor() {
   if (hx - area.x <= PEEK.band) return { side: -1, anchorX: area.x, screen: true, hwnd: null, dist: Math.round(hx - area.x) };
   if (area.x + area.width - hx <= PEEK.band) return { side: 1, anchorX: area.x + area.width, screen: true, hwnd: null, dist: Math.round(area.x + area.width - hx) };
   if (settings.peekWindowEdge === false) return null;
+  // 头顶要整颗落在窗口上沿以下：站在窗口「右上角」时上半身会露在窗口上方，
+  // 那种位置不该藏（露出来的那截没东西挡，看着就是站在窗口角上）
+  const hd = boneScreen('head');
+  const ppm0 = pxPerMeterNow() || 260;
+  const headTop = hd ? b.y + hd.y - 0.10 * ppm0 : top;
   let best = null, bestD = PEEK.band;
   for (const r of seat.rects) {
     if (bottom < r.y + 40 || top > r.y + r.h - 40) continue;   // 竖直方向要有交叠，否则是「脚下的窗口」
+    if (headTop < r.y + 8) continue;                            // 头顶在窗口上沿之上 = 上半身会露出来
     const dL = Math.abs(hx - r.x);
     if (dL < bestD) { bestD = dL; best = { side: -1, anchorX: r.x, screen: false, hwnd: r.id != null ? r.id : null, dist: Math.round(dL) }; }
     const dR = Math.abs(hx - (r.x + r.w));
@@ -1541,46 +1547,31 @@ function peekShape() {
   peek.shapeKey = Math.round(r.w) + 'x' + Math.round(r.h);
   const y0 = peek.cmdY != null ? peek.cmdY : Math.round(peekBounds().y);
   if (peek.relY == null) peek.relY = Math.round(y0 - r.y);   // 记下「我比窗口顶边低多少」，之后上下跟着走
-  // 双脚着地：落位前先把窗口上下挪到「脚底踩在任务栏顶边」，再算裁剪 ——
-  // 顺序不能反，裁剪区是窗口内的局部坐标，先裁后挪会让横线整体偏掉。
-  const wy = peekFeetY(r);
-  if (wy != null && Math.abs(wy - y0) > 2) {
-    peek.cmdY = wy;
-    peek.relY = wy - r.y;
-    try {
-      // x 传 null：横向原地不动（座位 x 来自缓存，写回去会把窗口横着拽一段）
-      const mv = window.pet.seatMove(null, wy, 0);
-      if (mv && typeof mv.then === 'function') {
-        return mv.then(() => peekShapeApply(r)).catch(() => peekShapeApply(r));
-      }
-    } catch (_) {}
-  }
+  // 不再为了「脚踩任务栏」把窗口上下挪：那等于把整只人往下拽，裁出来的下沿跟着偏，
+  // 而且模型本来没露到窗口下方时，根本不需要动高度。
   return peekShapeApply(r);
 }
 
-/* 落位高度：脚底踩在任务栏顶边；但头必须还在目标窗口的纵向范围内，
- * 否则「探头」会跑到窗口外面去（矮窗口/高窗口就会这样）。 */
-function peekFeetY(r) {
+/* 模型最下面的像素（窗口内局部坐标）。主进程只在「模型真的垂到目标窗口下沿以下」时
+ * 才加那条水平裁剪线；人整个在窗口上方时加横线纯属多余，还会把身子横切一刀。 */
+function peekBottomLocal() {
   const b = peekBounds();
-  const ft = feetScreen();
-  const hd = boneScreen('head');
-  if (!b || !ft || !hd || !seat.area) return null;
-  const floorY = seat.area.y + seat.area.height;
-  let y = Math.round(floorY - ft.y);
-  const pad = Math.min(40, Math.max(12, r.h * 0.08));
-  const lo = Math.round(r.y + pad - hd.y);
-  const hi = Math.round(r.y + r.h - pad - hd.y);
-  if (lo <= hi) y = Math.max(lo, Math.min(hi, y));
-  // 头顶别被推出屏幕顶边
-  const minY = Math.round(seat.area.y - hd.y + 16);
-  if (y < minY) y = minY;
-  return y;
+  if (!b) return null;
+  let maxY = -Infinity;
+  for (const k of ['leftFoot', 'rightFoot', 'leftLowerLeg', 'rightLowerLeg', 'hips']) {
+    const p = boneScreen(k);
+    if (p && p.y > maxY) maxY = p.y;
+  }
+  if (maxY === -Infinity) return null;
+  return Math.round(maxY + 24);      // 脚骨在脚踝，往下补 24px 才是鞋底
 }
 
 function peekShapeApply(r) {
   try {
-    const p = window.pet.shape({ cut: { x: r.x, y: r.y, w: r.w, h: r.h }, side: peek.side, slack: 0 });
+    const bot = peekBottomLocal();
+    const p = window.pet.shape({ cut: { x: r.x, y: r.y, w: r.w, h: r.h }, side: peek.side, slack: 0, bot });
     // slack=0：边线严格压在目标窗口边缘上，不留余量（留 8px 会有一小条露进对方窗口里）
+    // bot：模型下沿在窗口里的位置 —— 只有它比目标窗口下沿更低时才需要第二条横线
     // 边线在窗口里的位置，必须用主进程裁剪时那同一份 bounds 算，
     // 否则模型对齐的是旧坐标、裁剪用的是新坐标，就是「裁剪位置不准」的来源
     if (p && typeof p.then === 'function') {
@@ -1664,19 +1655,30 @@ function applyPeekPosition(ms) {
   const ppm = pxPerMeterNow() || 260;
   let anchorPx;
   if (peek.screen) {
-    /* 屏幕边缘：挡人的是屏幕本身（真裁切），所以身子必须整体挪到屏外去，
-     * 只让头和手跨过边线 —— 按头定位，内缩量由 peekInsetM() 给（很小）。 */
-    if (peek.stage === 'in') {
-      // 先整个人退到屏外（屏幕上什么都看不见），再从屏外探进来
-      const hp = boneScreen('hips');
-      if (!hp) return;
-      anchorPx = hp.x + inward * 0.30 * ppm;
-    } else {
-      const hd = boneScreen('head');
-      if (!hd) return;
-      anchorPx = hd.x - inward * peekInsetM() * ppm;   // 头心落在边线内侧
+    /* 屏幕边缘：和窗口边缘同一套 —— 窗口只在开头摆一次，之后【再也不动】，
+     * 探头全靠模型在世界坐标里横移（peekWorldShift），屏外那半截由屏幕本身裁掉。
+     * 摆法：把「屏幕边线」放到模型当前所在的那一列（edgeLocal），
+     * 窗口因此有一侧伸到屏外 —— 那一段就是她躲进去之后待的地方。 */
+    if (peek.edgeLocal != null) {
+      peek.cmdY = Math.round(ty);
+      return;                                    // 已经摆好，之后一律不动窗口
     }
-  } else if (peek.stage === 'in') {
+    const W = window.innerWidth;
+    const ref = boneScreen(peek.stage === 'in' ? 'hips' : 'head') || boneScreen('hips') || boneScreen('head');
+    if (!ref) return;
+    // 边线摆在她身子【外侧】6cm：此刻她整个人还在屏内，接着 'in' 阶段把自己挪到屏外
+    // 夹在窗口 40%~80% 处，保证屏外那一段够她整个人躲进去
+    const edgeLocal = Math.round(Math.max(W * 0.40, Math.min(W * 0.80, ref.x - inward * 0.06 * ppm)));
+    peek.edgeLocal = edgeLocal;
+    peek.cutOk = true;                           // 屏幕自己裁，不需要 SetWindowRgn
+    peek.lockAt = performance.now() + 260;       // 等窗口落稳再开始横移
+    const tx = Math.round(peek.anchorX - edgeLocal);
+    peek.cmdX = tx;
+    peek.cmdY = Math.round(ty);
+    try { window.pet.seatMove(tx, Math.round(ty), ms == null ? 320 : ms); } catch (_) {}
+    return;
+  }
+  if (peek.stage === 'in') {
     // 窗口边缘：先把人整个停在边线外侧（髋在边外 34cm），
     // 之后由 peekWorldShift 在世界坐标里把人「推」进去 —— 裁剪在她开始往里挪之前就上好
     const hp = boneScreen('hips');
@@ -1722,13 +1724,11 @@ function peekServo(now) {
  * 判据用窗口内坐标（edgeLocal 来自主进程裁剪时用的同一份 bounds），
  * 与窗口当前在哪完全无关，所以窗口怎么动都不会带偏。 */
 function peekHeadInsetM() {
-  if (peek.stage === 'in') return -0.22;      // 负 = 缩到窗口内侧，被裁掉
-  if (peek.stage === 'out') return 0.26;      // 探出去更多
-  return 0.15;                                // grip / peek
+  if (peek.stage === 'in') return -0.22;      // 负 = 缩到边线外侧，被裁掉
+  return peekInsetM();                        // out / grip / peek 与手臂用的边线同一份
 }
 
 function peekWorldShift() {
-  if (peek.screen !== false) return;
   if (peek.edgeLocal == null) return;
   if (!peek.lockAt || performance.now() < peek.lockAt) return;
   // 裁剪没落地之前，一步都不许往里挪 —— 否则会先有一瞬间「整只人压在窗口上」
@@ -1739,7 +1739,10 @@ function peekWorldShift() {
   const want = peek.edgeLocal + peekInward() * peekHeadInsetM() * ppm;
   const errM = (want - hd.x) / ppm;
   // 限速：一次最多走 5mm（≈0.3 m/s），否则 0.2 米的位移两帧就冲完了，看着像瞬移
-  const step = Math.max(-0.005, Math.min(0.005, errM * 0.32));
+  // 屏幕边没有窗口可挪，全靠她自己在窗内走到屏外，'in' 只有 560ms，
+  // 所以这条路径限速放宽到 20mm/帧（≈1.2 m/s），才来得及整个躲进去。
+  const cap = peek.screen ? 0.02 : 0.005;
+  const step = Math.max(-cap, Math.min(cap, errM * 0.32));
   peek.shift = Math.max(-0.75, Math.min(0.75, (peek.shift || 0) + step));
 }
 
@@ -1937,7 +1940,7 @@ function peekStart(anchor) {
   peek.checked = false;
   peek.half = bodyHalfPx();                 // 半身宽必须在正面站姿下量，侧身之后量不准
   peek.yaw = 0;                             // 身体与屏幕平行，不侧身
-  peek.stageAt = performance.now() + 560;   // 缩出去这一段
+  peek.stageAt = performance.now() + (anchor.screen ? 780 : 560);   // 缩出去这一段（屏幕边要靠她自己走，多给点时间）
   peek.posAt = 0;
   peek.nearFrom = 0;
   stopWalk();
@@ -2090,15 +2093,15 @@ function updatePeek(dt, now) {
     peek.headW += (hT - peek.headW) * Math.min(1, dt / 0.30);
     peek.outW += (oT - peek.outW) * Math.min(1, dt / 0.35);
 
-    if (peek.screen) peekServo(now);          // 屏幕边缘没有裁剪区，仍旧靠挪窗口
-    else peekWorldShift();                    // 窗口边缘：窗口不动，模型自己横移
+    // 屏幕边缘和窗口边缘用同一套：窗口摆好就再也不动，探头全靠模型自己横移
+    peekWorldShift();
 
     // 手伸到位之前不动窗口：这时手还没伸出来，按头定位会把身子提前拖进来
     if (peek.stage === 'grip' && peek.posAt && now >= peek.posAt) {
       peek.posAt = 0;
       peek.positioned = true;
-      applyPeekPosition(300);                 // 只此一次：按头把脑袋挪到边线内侧
-      peek.lockAt = now + 340;                // 等窗口停稳再开始推模型
+      applyPeekPosition(300);                 // 窗口边缘：只此一次把脑袋挪到边线内侧（屏幕边缘早已摆好，这里直接返回）
+      if (!peek.screen) peek.lockAt = now + 340;   // 等窗口停稳再开始推模型
     }
 
     if (now >= peek.stageAt) {
