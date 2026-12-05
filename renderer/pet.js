@@ -1679,6 +1679,7 @@ function peekStart(anchor) {
   peek.shapeStage = '';
   peek.shapeDirty = false;
   peek.shapeReadyAt = 0;
+  peek.shapeSize = '';
   peek.servoAt = 0;
   peek.relY = null;
   peek.shapeKey = '';
@@ -1692,6 +1693,12 @@ function peekStart(anchor) {
   stopWalk();
   if (brain.current) { brain.current = null; brain.fading.length = 0; }
   turnTo(0, 0.35);
+  // 现在就记下「我比目标窗口顶边低多少」，上下跟随从第一帧就能用（不必等裁剪算完）
+  if (!anchor.screen && anchor.hwnd != null) {
+    const r0 = seat.rects.find((x) => x.id === anchor.hwnd);
+    const b0 = peekBounds();
+    if (r0 && b0) peek.relY = Math.round(b0.y - r0.y);
+  }
   applyPeekPosition(420);                   // 第一步：整体退到边线外（这时屏幕上看不见人）
   console.log('[peek] in side=' + anchor.side + ' screen=' + anchor.screen);
   return true;
@@ -1785,7 +1792,8 @@ function updatePeek(dt, now) {
         peek.shapeStage = peek.stage;
         peek.shapeDirty = true;
         peek.shapeReadyAt = now + 380;      // 等姿态缓动 + 伺服落位
-      } else if (sizeKey && sizeKey !== peek.shapeKey) {
+      } else if (sizeKey && sizeKey !== peek.shapeSize) {
+        peek.shapeSize = sizeKey;           // 记「已经看到了哪个尺寸」，别每帧重排计时器
         peek.shapeDirty = true;
         peek.shapeReadyAt = now + 380;
       }
