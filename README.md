@@ -96,6 +96,61 @@ node test-client.js
 
 依次跑 `ping → sys.info → bone.list → action.list → expression.list → setting.get → say → action.play → start_stream → state.get → stop_stream`。
 
+## BVH 动作库（模型自匹配）
+
+动作目录由 `settings.json` 的 `animDir` 指定，支持两种文件格式，可以混放：
+
+| 格式 | 起源 | 依赖模型吗 |
+| --- | --- | --- |
+| `quat` | `tools/bvh2stream.mjs` 按某个 VRM 预烘 | **是**，换模型必须重生成 |
+| `srcquat` | `tools/bvh2src.mjs` 只存源骨架动作 | **否**，渲染端按当前模型现算 |
+
+推荐用 `srcquat`：转换一次，之后换任何 VRM 都不用重跑。
+
+```bash
+# 转成模型无关动作库（不需要指定 VRM）
+node tools/bvh2src.mjs --dir "E:\3d-animations\bvh" --out "E:\3d-animations\bvh_src"
+```
+
+运行时重定向在 `renderer/retarget.js`：
+
+- 模型加载后 `buildSelfMatch()` 采一份静息骨架快照（必须在 `vrm.humanoid.update()` 之前，否则拿到的是被摆过姿势的值）；
+- 轴向修正 `K`、根骨修正 `Kg`、骨段静息方向全部按当前模型现算；
+- 播放某个动作时 `adaptAnim()` 把 `srcquat` 压成该模型的帧数据并缓存，同一模型只算一次（24 个动作首次播放总耗时约 1s，单个最长动作约 200ms）；
+- 模型没有的骨（缺 toes、缺手指等）自动跳过，不报错。
+
+`srcquat` 里的骨骼数据与模型无关，坑只在三处：一是 `fix`（整体竖直修正）是**每个动作自己的**，不能并进骨架缓存；二是叶骨（头/手/脚趾）只能叠自身局部旋转，不能拿绝对朝向硬套，否则会固定歪头、脚趾翻 180°；三是链式骨（小腿、脚掌等）**不能用逐帧递推的 rotation-minimizing**——它只保证骨段指向对，绕骨轴那一圈靠上一帧累积，长动作里会一路漂移（实测 `dance_long` 小腿漂了 133–159°、左右还反向，表现为脚腕歪、小腿像被拧过去）。
+
+现在链式骨一律走 swing + twist：
+
+- swing：骨段方向按静息骨轴到目标方向的最短弧求解，每帧独立，方向误差 0.00°；
+- twist：绕骨轴的自转从源数据现测，只在腿链（`leftUpperLeg` / `leftLowerLeg` / `leftFoot` 及右侧）注入，限幅 ±12°、一阶低通 τ=0.12s，压掉源数据里 50–70°/帧 的膝踝抖动；
+- 脖子、手臂的扭转噪声太大，只做方向对齐，避免头抖、胳膊乱转。
+
+参数在 `createRetargeter(rest, { twistLimitDeg, twistTau, twistBones })`，默认值就是上面这套。
+
+回归验证：
+
+```bash
+node tools/_verify_retarget.mjs     # 与预烘结果逐帧比对（链式骨应 ≤0.2°）
+node tools/_check_models.mjs <a.vrm> <b.vrm>   # 同一份动作喂不同模型
+```
+
+## 动作补充层（末端不僵）
+
+这套 BVH 只带大关节，头 / 腕 / 踝 / 趾的通道幅度普遍只有 1–3°，手指完全没有，
+直接播会显得末端焊死。`renderer/motion_layer.js` 在流式姿态写完之后补最后一手：
+
+| 层 | 作用 | 参数 |
+| --- | --- | --- |
+| 视线回归 | 流式动作会覆盖 `applyLife` 写好的头部朝向，这里再叠一次 | 与 `applyLife` 同权重：头 0.6/0.65、颈 0.3/0.3 |
+| 呼吸 | spine / chest 低频起伏，消掉完全静止的机械感 | 双频正弦，最大约 0.8° |
+| 末端阻尼 | head / hand / foot / toes 指数跟随，挥臂转身时有拖尾 | 时间常数 τ≈38–75 ms |
+
+- 只在「本帧被流式覆盖过」的骨上生效，不会和静息姿态的视线跟随重复叠加。
+- 开关：`settings.json` 的 `motionLayer`（默认 `true`），关掉即完全还原原始动作。
+- 不做的手指摆动：源数据没有指骨，凭空让手指动会像抽搐，只能给常量微曲，暂不实现。
+
 ## 目录
 
 ```
@@ -103,6 +158,10 @@ main.js            主进程：窗口、静态服务、设置读写、WS/TCP 桥
 preload.js         contextBridge，只暴露必要 API
 renderer/index.html  importmap + 画布 + 设置面板 + 气泡
 renderer/pet.js    three.js 舞台、VRM 加载、姿态合成、动作/待机大脑、交互
+renderer/retarget.js  BVH 动作的运行时重定向（模型自匹配）
+renderer/motion_layer.js  动作补充层（视线 / 呼吸 / 末端阻尼）
+tools/bvh2src.mjs  BVH → 模型无关动作（推荐）
+tools/bvh2stream.mjs  BVH → 指定模型的预烘动作（旧路线）
 config.json        模型与窗口/端口
 settings.json      用户偏好（自动生成）
 test-client.js     协议自检
