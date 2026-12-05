@@ -1413,9 +1413,27 @@ function syncPeekToTarget() {
   const wantY = peek.relY != null ? Math.round(r.y + peek.relY) : null;
   const movedX = Math.abs(ax - peek.anchorX) > 0.5;
   const movedY = wantY != null && (peek.cmdY == null || Math.abs(wantY - peek.cmdY) > 0.5);
-  if (!movedX && !movedY && peek.cmdX != null) return false;
   peek.anchorX = ax;
-  if (wantY != null) peek.cmdY = wantY;
+  peek.cmdY = wantY != null ? wantY : peek.cmdY;
+
+  // 窗口边缘：裁剪已经定死了「边线在窗口里的位置」，所以这里【只能整体平移】，
+  // 绝不能再按头去重新落位 —— 按头重算会让窗口相对目标窗口滑一段，
+  // 裁剪区却还留在原地，露出来的那条就跑到目标窗口里面去了（这就是「裁剪线偏移」）。
+  if (peek.offX != null) {
+    if (!movedX && !movedY) return false;
+    const tx = Math.round(ax + peek.offX);
+    if (Math.abs(tx - (peek.cmdX == null ? -1e9 : peek.cmdX)) < 0.5 && !movedY) return false;
+    peek.cmdX = tx;
+    try { window.pet.seatMove(tx, Math.round(peek.cmdY != null ? peek.cmdY : r.y), 0); } catch (_) {}
+    if (performance.now() - (peek.followAt || 0) > 500) {
+      peek.followAt = performance.now();
+      console.log('[peek] follow ax=' + Math.round(ax) + ' tx=' + tx + ' ty=' + peek.cmdY + ' ' + (peek.stage || ''));
+    }
+    return true;
+  }
+
+  // 裁剪还没量（offX 未知）：这时窗口还在按头定位，交给 applyPeekPosition
+  if (!movedX && !movedY && peek.cmdX != null) return false;
   applyPeekPosition(0);
   if (peek.cmdX != null && performance.now() - (peek.followAt || 0) > 500) {
     peek.followAt = performance.now();
@@ -1449,7 +1467,8 @@ function peekShape() {
   const y0 = peek.cmdY != null ? peek.cmdY : Math.round(peekBounds().y);
   if (peek.relY == null) peek.relY = Math.round(y0 - r.y);   // 记下「我比窗口顶边低多少」，之后上下跟着走
   try {
-    const p = window.pet.shape({ cut: { x: r.x, y: r.y, w: r.w, h: r.h }, side: peek.side, slack: 8 });
+    const p = window.pet.shape({ cut: { x: r.x, y: r.y, w: r.w, h: r.h }, side: peek.side, slack: 0 });
+    // slack=0：边线严格压在目标窗口边缘上，不留余量（留 8px 会有一小条露进对方窗口里）
     // 边线在窗口里的位置，必须用主进程裁剪时那同一份 bounds 算，
     // 否则模型对齐的是旧坐标、裁剪用的是新坐标，就是「裁剪位置不准」的来源
     if (p && typeof p.then === 'function') {
@@ -1465,7 +1484,16 @@ function peekShape() {
         }
         if (!res.bounds || !peek.on || peek.screen !== false) return;
         peek.edgeLocal = peek.anchorX - res.bounds.x;
-        console.log('[peek] edgeLocal=' + Math.round(peek.edgeLocal));
+        // 记下「窗口相对目标窗口边缘」的固定位移：之后跟随只按这个位移整体平移，
+        // 裁剪区（窗口内局部坐标）就不会再和真实边线错开
+        peek.offX = res.bounds.x - peek.anchorX;
+        if (res.cut) {
+          peek.offY = res.bounds.y - res.cut.y;
+          peek.relY = peek.offY;
+        }
+        peek.cmdX = res.bounds.x;
+        if (res.bounds.y != null) peek.cmdY = res.bounds.y;
+        console.log('[peek] edgeLocal=' + Math.round(peek.edgeLocal) + ' offX=' + Math.round(peek.offX));
       }).catch(() => {
         peek.shapeOn = false;
         peek.shapeSize = '';
@@ -1737,6 +1765,8 @@ function peekStart(anchor) {
   peek.relY = null;
   peek.shift = 0;                           // 窗口内的横移量（米）
   peek.edgeLocal = null;                    // 边线在窗口里的 x（来自裁剪时那份 bounds）
+  peek.offX = null;                         // 窗口相对目标边线的固定位移（裁剪那一刻定下）
+  peek.offY = null;
   peek.lockAt = 0;
   peek.shapeKey = '';
   peek.shapeOn = false;

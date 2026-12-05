@@ -789,7 +789,7 @@ ipcMain.handle('shape', (_e, m) => {
       ? 'side=' + shapeSide + ' cut=' + [Math.round(shapeCut.x), Math.round(shapeCut.y), Math.round(shapeCut.w), Math.round(shapeCut.h)].join(',')
       : 'reset') + ' → ' + rects.map((q) => [q.x, q.y, q.width, q.height].join(',')).join(' | '));
   }
-  return { ok: true, rects, bounds: win.getBounds() };
+  return { ok: true, rects, bounds: win.getBounds(), cut: shapeCut };
 });
 
 /* 吸附定位：把窗口缓动到目标坐标（对应原版 snapSmoothingTime = 0.12s） */
