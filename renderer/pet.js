@@ -1420,16 +1420,8 @@ function syncPeekToTarget() {
   // 绝不能再按头去重新落位 —— 按头重算会让窗口相对目标窗口滑一段，
   // 裁剪区却还留在原地，露出来的那条就跑到目标窗口里面去了（这就是「裁剪线偏移」）。
   if (peek.offX != null) {
-    if (!movedX && !movedY) return false;
-    const tx = Math.round(ax + peek.offX);
-    if (Math.abs(tx - (peek.cmdX == null ? -1e9 : peek.cmdX)) < 0.5 && !movedY) return false;
-    peek.cmdX = tx;
-    try { window.pet.seatMove(tx, Math.round(peek.cmdY != null ? peek.cmdY : r.y), 0); } catch (_) {}
-    if (performance.now() - (peek.followAt || 0) > 500) {
-      peek.followAt = performance.now();
-      console.log('[peek] follow ax=' + Math.round(ax) + ' tx=' + tx + ' ty=' + peek.cmdY + ' ' + (peek.stage || ''));
-    }
-    return true;
+    // 主进程已经在逐拍跟了，这里只更新参考值，不再 setPosition（两处都动会互相打架）
+    return false;
   }
 
   // 裁剪还没量（offX 未知）：这时窗口还在按头定位，交给 applyPeekPosition
@@ -1494,6 +1486,12 @@ function peekShape() {
         }
         peek.cmdX = res.bounds.x;
         if (res.bounds.y != null) peek.cmdY = res.bounds.y;
+        // 交给主进程做逐拍跟随：省掉「矩形→渲染帧→IPC→setPosition」这一整段延迟
+        if (window.pet.peekFollow) {
+          try {
+            window.pet.peekFollow({ hwnd: peek.hwnd, side: peek.side, offX: peek.offX, offY: peek.offY });
+          } catch (_) {}
+        }
         console.log('[peek] edgeLocal=' + Math.round(peek.edgeLocal) + ' offX=' + Math.round(peek.offX));
       }).catch(() => {
         peek.shapeOn = false;
@@ -1775,6 +1773,7 @@ function peekStart(anchor) {
   peek.offX = null;                         // 窗口相对目标边线的固定位移（裁剪那一刻定下）
   peek.offY = null;
   peek.cutOk = false;                       // 裁剪真的设上了才允许模型往里挪
+  if (window.pet && window.pet.peekFollow) { try { window.pet.peekFollow({ off: true }); } catch (_) {} }
   peek.lockAt = 0;
   peek.shapeKey = '';
   peek.shapeOn = false;
@@ -1806,6 +1805,7 @@ function peekShapeClear() {
   peek.shapeSize = '';
   peek.shapeDirty = false;
   if (!window.pet || typeof window.pet.shape !== 'function') return;
+  if (window.pet.peekFollow) { try { window.pet.peekFollow({ off: true }); } catch (_) {} }
   try { window.pet.shape(); } catch (_) {}
 }
 
@@ -4033,6 +4033,7 @@ window.pet.onCommand(async (msg) => {
           mode: seat.mode, lying: seat.lying, pose: seat.poseIdx, w: +seat.w.toFixed(2),
           hwnd: seat.hwnd, rel: seat.rel,
           bounds: seat.bounds, area: seat.area, rects: seat.rects.length,
+          rectIds: (seat.rects || []).map((x) => x.id),
           candidate: seat.candidate ? { mode: seat.candidate.mode, dist: seat.candidate.dist } : null,
           debug: seat.debug,
           liftPx: Number(settings.seatLiftPx) || 0,

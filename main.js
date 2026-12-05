@@ -554,6 +554,15 @@ let rectProc = null;
 let rectCache = { t: 0, wins: [] };
 let rectBuf = '';
 let rectRestartAt = 0;
+let rectLagAt = 0;
+let rectRate = 40;                      // 当前枚举间隔（ms）：40 平时 / 10 藏身跟随时
+
+/* 藏身期间才需要 100Hz 的窗口位置；平时 40ms 足够，别一直烧 CPU */
+function setScanRate(ms) {
+  rectRate = ms;
+  if (!rectProc || !rectProc.stdin || rectProc.stdin.destroyed) return;
+  try { rectProc.stdin.write(String(ms) + '\n'); } catch (_) {}
+}
 let rectStartAt = 0;
 let rectExeReady = null;   // null=未检查 true=可用 false=退回 ps1
 
@@ -583,13 +592,14 @@ function startRectScan() {
   let cmd, args;
   if (exe) {
     cmd = exe;
-    args = ['30', String(process.pid)];
+    args = ['40', String(process.pid)];   // 平时 40ms；藏身时由 setScanRate() 提到 10ms
   } else if (fs.existsSync(script)) {
     cmd = 'powershell.exe';
     args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-IntervalMs', '30', '-ExcludePid', String(process.pid)];
   } else { log('[rects] script missing'); return; }
   try {
-    rectProc = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    rectProc = spawn(cmd, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    try { rectProc.stdin.write(String(rectRate) + '\n'); } catch (_) {}
   } catch (e) {
     log('[rects] spawn failed ' + e.message);
     rectProc = null;
@@ -608,8 +618,13 @@ function startRectScan() {
         const j = JSON.parse(line);
         if (Array.isArray(j.wins)) {
           rectCache = j;
+          if (Date.now() - rectLagAt > 1500) {   // 只用来量化「扫描→到手」的延迟
+            rectLagAt = Date.now();
+            log('[rects] lag=' + (Date.now() - j.t) + 'ms n=' + j.wins.length);
+          }
           // 主动推给渲染进程：拉取模式每帧最多多等 70ms，跟手全靠这条推送
           if (win && !win.isDestroyed()) win.webContents.send('win-rects', rectCache);
+          applyPeekFollow();     // 藏身跟随直接在主进程做，少走一趟渲染进程（省 20~40ms）
         }
       } catch (_) {}
     }
@@ -638,6 +653,45 @@ function stopRectScan() {
   try { rectProc.kill(); } catch (_) {}
   rectProc = null;
 }
+
+/* ---------------- 藏身跟随（主进程直跟） ----------------
+ * 渲染进程只在裁剪那一刻把「窗口相对目标边线的固定位移」交给主进程，
+ * 之后每一拍矩形一到，主进程自己 setPosition —— 不再等渲染帧 + IPC 往返。
+ * 位移是绝对量（边线 + 固定偏移），所以不做插值，跟得死紧也不会累积误差。 */
+let peekFollow = null;
+let followLogAt = 0;
+
+function applyPeekFollow() {
+  if (!peekFollow || !win || win.isDestroyed()) return;
+  const r = (rectCache.wins || []).find((w) => String(w.id) === peekFollow.hwnd);
+  if (!r) return;
+  const ax = peekFollow.side > 0 ? r.x + r.w : r.x;
+  const nx = Math.round(ax + peekFollow.offX);
+  const ny = Math.round(r.y + peekFollow.offY);
+  const b = win.getBounds();
+  if (Date.now() - followLogAt > 2000) {
+    followLogAt = Date.now();
+    log('[follow] ax=' + Math.round(ax) + ' off=' + peekFollow.offX + ',' + peekFollow.offY +
+        ' → ' + nx + ',' + ny + ' was ' + b.x + ',' + b.y);
+  }
+  if (Math.abs(nx - b.x) < 1 && Math.abs(ny - b.y) < 1) return;
+  win.setPosition(nx, ny);
+}
+
+ipcMain.handle('peek-follow', (_e, m) => {
+  if (!m || m.off === true) { peekFollow = null; setScanRate(40); return { ok: true, off: true }; }
+  const hwnd = m.hwnd != null ? String(m.hwnd) : null;
+  if (!hwnd) { peekFollow = null; setScanRate(40); return { ok: false, error: 'no hwnd' }; }
+  setScanRate(10);
+  peekFollow = {
+    hwnd,
+    side: Number(m.side) < 0 ? -1 : 1,
+    offX: Math.round(Number(m.offX) || 0),
+    offY: Math.round(Number(m.offY) || 0)
+  };
+  applyPeekFollow();
+  return { ok: true, peekFollow };
+});
 
 ipcMain.handle('win-rects', () => ({ t: rectCache.t, wins: rectCache.wins || [] }));
 

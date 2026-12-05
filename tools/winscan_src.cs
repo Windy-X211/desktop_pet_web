@@ -78,11 +78,30 @@ public static class PetWinScan
         return sb.ToString();
     }
 
+    static int s_interval;   // 可运行时调整：stdin 写一行毫秒数即可（藏身时调快、平时调慢，省 CPU）
+
     public static int Main(string[] args)
     {
         int intervalMs = args.Length > 0 ? int.Parse(args[0]) : 60;
         int excludePid = args.Length > 1 ? int.Parse(args[1]) : 0;
-        if (intervalMs < 10) intervalMs = 10;
+        if (intervalMs < 5) intervalMs = 5;
+        s_interval = intervalMs;
+
+        var ctrl = new Thread(() =>
+        {
+            try
+            {
+                string line;
+                while ((line = Console.In.ReadLine()) != null)
+                {
+                    int v;
+                    if (int.TryParse(line.Trim(), out v) && v >= 5 && v <= 500) s_interval = v;
+                }
+            }
+            catch { }
+        });
+        ctrl.IsBackground = true;
+        ctrl.Start();
 
         var os = Console.OpenStandardOutput();
         var enc = new UTF8Encoding(false);
@@ -95,8 +114,10 @@ public static class PetWinScan
                 os.Write(bytes, 0, bytes.Length);
                 os.Flush();
             }
-            catch { }
-            Thread.Sleep(intervalMs);
+            catch { break; }   // 管道断了（父进程没了）：立刻退出，别留成僵尸进程一直空转
+            Thread.Sleep(s_interval);
         }
+        timeEndPeriod(1);
+        return 0;
     }
 }
