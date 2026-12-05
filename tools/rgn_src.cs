@@ -17,8 +17,17 @@ class Rgn
     static extern bool DeleteObject(IntPtr o);
     [DllImport("user32.dll")]
     static extern bool RedrawWindow(IntPtr h, IntPtr r, IntPtr rg, uint flags);
+    [DllImport("user32.dll")]
+    static extern int GetWindowRgn(IntPtr hWnd, IntPtr hRgn);
+    [DllImport("gdi32.dll")]
+    static extern int GetRgnBox(IntPtr hrgn, out RECT box);
+    [DllImport("user32.dll")]
+    static extern bool GetWindowRect(IntPtr h, out RECT r);
 
-    const uint RDW = 0x1 | 0x4 | 0x80 | 0x100 | 0x400;   // INVALIDATE|ERASE|ALLCHILDREN|UPDATENOW|FRAME
+    [StructLayout(LayoutKind.Sequential)]
+    struct RECT { public int L, T, R, B; }
+
+    const uint RDW = 0x1 | 0x4 | 0x80 | 0x400;   // INVALIDATE|ERASE|ALLCHILDREN|FRAME（不带 UPDATENOW：那是同步 SendMessage，会和 Electron 主线程死锁）
     const int RGN_OR = 2;
 
     static int Main(string[] a)
@@ -27,6 +36,20 @@ class Rgn
         long h;
         if (!long.TryParse(a[0], out h)) { Console.WriteLine("bad hwnd"); return 2; }
         IntPtr hwnd = new IntPtr(h);
+
+        if (a[1] == "probe")
+        {
+            RECT wr;
+            GetWindowRect(hwnd, out wr);
+            IntPtr tmp = CreateRectRgn(0, 0, 1, 1);
+            int kind = GetWindowRgn(hwnd, tmp);
+            RECT box;
+            int okBox = GetRgnBox(tmp, out box);
+            DeleteObject(tmp);
+            Console.WriteLine("win=" + wr.L + "," + wr.T + "," + (wr.R - wr.L) + "," + (wr.B - wr.T)
+                + " kind=" + kind + " box=" + (okBox > 0 ? box.L + "," + box.T + "," + box.R + "," + box.B : "none"));
+            return 0;
+        }
 
         if (a[1] == "reset")
         {

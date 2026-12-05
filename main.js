@@ -684,12 +684,18 @@ function hwndString() {
   return h.length >= 8 ? h.readBigUInt64LE(0).toString() : String(h.readUInt32LE(0));
 }
 
-/* DIP → 物理像素：窗口区域必须是物理像素，缩放 125% 时不换算会整体缩小一圈 */
+/* 千万不要 spawnSync：rgn.exe 里的 SetWindowRgn/RedrawWindow 都是同步发给
+ * 「拥有这个窗口的线程」= Electron 主线程的消息，主线程要是正卡在 spawnSync 等它，
+ * 两边就是互等死锁（表现就是 exit null、超时被 kill）。所以一律异步 spawn。 */
+let rgnBusy = false;
+let rgnPending = null;
+
 function applyRegion(rects) {
   const exe = ensureRgnExe();
-  if (!exe) throw new Error('rgn.exe 不可用');
+  if (!exe) { log('[shape] rgn.exe 不可用'); return; }
   const b = win.getBounds();
-  const sf = (screen.getDisplayMatching(b).scaleFactor || 1);
+  let sf = 1;
+  try { sf = screen.getDisplayMatching(b).scaleFactor || 1; } catch (_) {}
   const full = rects.length === 1 && rects[0].x <= 0 && rects[0].y <= 0 &&
     rects[0].width >= b.width - 1 && rects[0].height >= b.height - 1;
   const args = [hwndString()];
@@ -702,9 +708,41 @@ function applyRegion(rects) {
       ].join(','));
     }
   }
-  const out = require('child_process').spawnSync(exe, args, { windowsHide: true, encoding: 'utf8', timeout: 4000 });
-  if (out.status !== 0) throw new Error(String(out.stdout || out.stderr || '').trim() || ('exit ' + out.status));
-  return args;
+  // 串行化：一次只飞一个，期间来的只留最后一次
+  if (rgnBusy) { rgnPending = args; return; }
+  rgnBusy = true;
+  runRgn(exe, args);
+}
+
+function runRgn(exe, args) {
+  let out = '';
+  let p;
+  try {
+    p = spawn(exe, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    rgnBusy = false;
+    log('[shape] spawn 失败 ' + e.message);
+    return;
+  }
+  p.stdout.setEncoding('utf8');
+  p.stderr.setEncoding('utf8');
+  p.stdout.on('data', (d) => { out += d; });
+  p.stderr.on('data', (d) => { out += d; });
+  const done = (why) => {
+    if (why) log('[shape] 失败 ' + why + ' ' + out.trim());
+    rgnBusy = false;
+    if (rgnPending) { const nx = rgnPending; rgnPending = null; applyRegionArgs(exe, nx); }
+  };
+  p.on('error', (e) => done(e.message));
+  p.on('close', (code) => {
+    if (code === 0) { shapeLastApplied = args; done(null); }
+    else done('exit ' + code + ' ' + out.trim());
+  });
+}
+
+function applyRegionArgs(exe, args) {
+  rgnBusy = true;
+  runRgn(exe, args);
 }
 
 function applyShapeNow() {
@@ -730,8 +768,7 @@ function applyShapeNow() {
   if (!rects || !rects.length) rects = [{ x: 0, y: 0, width: W, height: H }];
   shapeLastRects = rects;
   let applied = null;
-  try { applied = applyRegion(rects); } catch (e) { log('[shape] 失败 ' + e.message); return null; }
-  shapeLastApplied = applied;
+  applyRegion(rects);           // 异步：绝不能在主线程等它
   return rects;
 }
 
@@ -825,9 +862,43 @@ async function handle(cmd) {
     case 'seat.stand':
     case 'seat.lift':
     case 'peek.toggle':
+    case 'peek.force':
     case 'peek.stop': {
       const r = await callRenderer(cmd);
       return wrap(r.ok, r.result, r.error);
+    }
+    case 'window.move': {
+      if (!win || win.isDestroyed()) return wrap(false, null, 'no window');
+      const x = Math.round(Number(cmd.x)), y = Math.round(Number(cmd.y));
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return wrap(false, null, 'bad x/y');
+      win.setPosition(x, y);
+      return wrap(true, { bounds: win.getBounds() });
+    }
+    case 'shape.state':
+      return wrap(true, {
+        rgn: !!rgnExeReady,
+        cut: shapeCut, side: shapeSide, slack: shapeSlack,
+        rects: shapeLastRects, applied: shapeLastApplied,
+        bounds: win && !win.isDestroyed() ? win.getBounds() : null
+      });
+    case 'shape.apply': {
+      // 测试用：直接按给定 cut 裁一次（不带 cut 就用上次的）
+      if (cmd.cut) {
+        shapeCut = { x: Number(cmd.cut.x) || 0, y: Number(cmd.cut.y) || 0,
+          w: Math.max(0, Number(cmd.cut.w) || 0), h: Math.max(0, Number(cmd.cut.h) || 0) };
+        shapeSide = Number(cmd.side) < 0 ? -1 : 1;
+        shapeSlack = Math.max(0, Number(cmd.slack) || 8);
+      }
+      const rects = applyShapeNow();
+      log('[shape] manual → ' + (rects ? rects.map((q) => [q.x, q.y, q.width, q.height].join(',')).join(' | ') : 'fail'));
+      return wrap(!!rects, { rects, bounds: win.getBounds() });
+    }
+    case 'shape.reset': {
+      shapeCut = null;
+      shapeLastRects = null;
+      const rects = applyShapeNow();
+      log('[shape] manual reset');
+      return wrap(!!rects, { rects });
     }
     case 'sys.shutdown':
       setTimeout(() => app.quit(), 100);

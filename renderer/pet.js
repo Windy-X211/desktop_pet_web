@@ -1760,12 +1760,24 @@ function peekStart(anchor) {
   return true;
 }
 
+/* 无条件撤掉裁剪：不依赖本地的 shapeOn 标记。
+ * 只要主进程那边还留着 cut，窗口就一直被裁着人看不见，这个 reset 必须发。 */
+function peekShapeClear() {
+  peek.shapeOn = false;
+  peek.shapeKey = '';
+  peek.shapeSize = '';
+  peek.shapeDirty = false;
+  if (!window.pet || typeof window.pet.shape !== 'function') return;
+  try { window.pet.shape(); } catch (_) {}
+}
+
 function peekStop(reason) {
   if (!peek.on) return;
   console.log('[peek] stop (' + (reason || '') + ')');
   peek.zAt = 0;
   peek.on = false;
-  peekShape(true);   // 先关形状再出来，否则人会被裁在边外看不见
+  peekShapeClear();               // 先关形状再出来，否则人会被裁在边外看不见
+  peek.shift = 0;                 // 探头位移当场归零（窗口外的位移没有意义了）
   peek.w = 0;
   peek.gripW = 0;
   peek.headW = 0;
@@ -1826,7 +1838,7 @@ function peekProbe() {
 
 function updatePeek(dt, now) {
   const on = settings.peekEdges !== false;
-  if (!peek.on && peek.shapeOn) peekShape(true);   // 兜底：任何路径没走 peekStop 也要把形状撤掉
+  if (!peek.on && peek.shapeOn) peekShapeClear();   // 兜底：任何路径没走 peekStop 也要把形状撤掉
   if (!on) { if (peek.on) peekStop('off'); peek.w = 0; return; }
 
   const tgt = peek.on ? 1 : 0;
@@ -1845,8 +1857,11 @@ function updatePeek(dt, now) {
       const r = seat.rects.find((x) => x.id === peek.hwnd);
       const sizeKey = r ? Math.round(r.w) + 'x' + Math.round(r.h) : '';
       if (!peek.shapeOn) {
-        peek.shapeDirty = true;             // 一次藏身只量一次
-        peek.shapeReadyAt = now + 380;
+        // 只在「还没排上」时排一次：否则每帧都往后推 380ms，永远等不到
+        if (!peek.shapeDirty) {
+          peek.shapeDirty = true;
+          peek.shapeReadyAt = now + 380;
+        }
       } else if (sizeKey && sizeKey !== peek.shapeSize) {
         peek.shapeSize = sizeKey;           // 记「已经看到了哪个尺寸」，别每帧重排计时器
         peek.shapeDirty = true;
@@ -1858,6 +1873,7 @@ function updatePeek(dt, now) {
       const settled = now >= (peek.lockAt || 0);
       if (peek.shapeDirty && quiet && settled && now >= (peek.shapeReadyAt || 0)) {
         peek.shapeDirty = false;
+        peek.shapeSize = sizeKey;           // 记下这次量的是哪个尺寸，别下一帧又当成「尺寸变了」
         peekShape();
       }
     }
@@ -3982,13 +3998,27 @@ window.pet.onCommand(async (msg) => {
           candidate: seat.candidate ? { mode: seat.candidate.mode, dist: seat.candidate.dist } : null,
           debug: seat.debug,
           liftPx: Number(settings.seatLiftPx) || 0,
-          peek: { on: peek.on, stage: peek.stage, side: peek.side, screen: peek.screen, anchorX: peek.anchorX, w: +peek.w.toFixed(2), anchor: peek.debug, probe: peekProbe() }
+          peek: { on: peek.on, stage: peek.stage, side: peek.side, screen: peek.screen, anchorX: peek.anchorX, w: +peek.w.toFixed(2), anchor: peek.debug, probe: peekProbe(),
+      positioned: peek.positioned, shapeOn: peek.shapeOn, shapeKey: peek.shapeKey, shapeSize: peek.shapeSize, shapeDirty: peek.shapeDirty,
+      edgeLocal: peek.edgeLocal, shift: peek.shift, lockAt: peek.lockAt, relY: peek.relY, hwnd: peek.hwnd, cmdX: peek.cmdX, cmdY: peek.cmdY }
         });
       case 'peek.toggle':
         return reply(true, { result: await peekToggle(msg.side) });
       case 'peek.stop':
         peekStop('cmd');
         return reply(true, { ok: true });
+      case 'peek.force': {
+        // 调试/联调用：指定某个窗口的某条竖边强制藏身，绕开「附近有没有边」的判定
+        await refreshSeatGeom();
+        const r = (seat.rects || []).find((x) => String(x.id) === String(msg.hwnd));
+        if (!r) return reply(false, null, 'no such rect');
+        const sd = Number(msg.side) < 0 ? -1 : 1;
+        const a = { side: sd, anchorX: sd < 0 ? r.x : r.x + r.w, screen: false, hwnd: r.id, dist: 0 };
+        if (seat.mode) seatStand('peek');
+        peekCooldownClear();
+        peekStart(a);
+        return reply(true, { anchor: a });
+      }
       case 'seat.lift': {
         settings.seatLiftPx = clamp(Number(msg.px) || 0, -60, 60);
         window.pet.saveSettings({ ...settings });
