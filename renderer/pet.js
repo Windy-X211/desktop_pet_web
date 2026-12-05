@@ -1338,6 +1338,7 @@ const peek = {
   lastE: 0,
   badCount: 0,
   cmdX: null,          // 最近一次设定的窗口 x（伺服用它算误差，避免读到滞后的 bounds）
+  mainFollow: false,   // 窗口边缘藏身：窗口平移由主进程直接做（零渲染延迟）
   stageAt: 0,
   nextAt: 0,
   nearFrom: 0,
@@ -1402,8 +1403,13 @@ function syncPeekToTarget() {
   const dx = ax - peek.anchorX;
   if (Math.abs(dx) > 0.5) {
     peek.anchorX = ax;
-    // 纯位移跟随：目标窗口横移多少，我们就横移多少。
-    // 不再重算「头该落在哪」（那条路径要经过骨骼投影，头一动就会吃掉一点位移，看着就松）。
+    // 窗口边缘：窗口本身的平移由主进程在拿到矩形的同一拍里做（零渲染延迟），
+    // 这里只把账对齐，绝不再发一次位移，否则两边都挪就翻倍了。
+    if (peek.mainFollow) {
+      if (peek.cmdX != null) peek.cmdX = Math.round(peek.cmdX + dx);
+      return;
+    }
+    // 屏幕边缘（没有主进程跟随）：自己按纯位移跟
     if (peek.cmdX == null || peek.stage === 'in') {
       applyPeekPosition(0);
     } else {
@@ -1506,7 +1512,9 @@ function peekServo(now) {
   const inset = peekInsetM() * (pxPerMeterNow() || 260);
   const want = Math.round(peek.anchorX - (hd.x - inward * inset));
   const cur = peek.cmdX != null ? peek.cmdX : Math.round(b.x);
-  if (Math.abs(want - cur) > 1) {
+  // 主进程跟随在跑的时候，横向位移已经由它做掉了；
+  // 这里只纠姿态引起的小偏差，死区放宽，免得和它互相拽。
+  if (Math.abs(want - cur) > (peek.mainFollow ? 6 : 1)) {
     peek.cmdX = want;
     try { window.pet.seatMove(want, Math.round(b.y), 0); } catch (_) {}
   }
@@ -1650,6 +1658,13 @@ function peekStart(anchor) {
   peek.anchorX = anchor.anchorX;
   peek.screen = anchor.screen;
   peek.hwnd = anchor.hwnd;
+  // 窗口边缘：把「跟谁」交给主进程，由它在每拍窗口矩形到达时直接平移我们的窗口
+  peek.mainFollow = !anchor.screen && anchor.hwnd != null;
+  if (peek.mainFollow) {
+    try { window.pet.peekFollow({ hwnd: anchor.hwnd, side: anchor.side }); } catch (_) {}
+  } else {
+    try { window.pet.peekFollow(null); } catch (_) {}
+  }
   peek.w = 0;
   peek.gripW = 0;
   peek.headW = 0;
@@ -1684,6 +1699,9 @@ function peekStart(anchor) {
 function peekStop(reason) {
   if (!peek.on) return;
   console.log('[peek] stop (' + (reason || '') + ')');
+  // 先摘掉跟随，再恢复置顶：顺序反了会在恢复后又被人拖走一下
+  try { window.pet.peekFollow(null); } catch (_) {}
+  peek.mainFollow = false;
   // 之前压到了别的窗口下面，出来要把置顶还回去
   if (!peek.screen && peek.hwnd != null) {
     try { window.pet.zorder({ restore: true }); } catch (_) {}

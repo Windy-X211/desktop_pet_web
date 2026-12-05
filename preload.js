@@ -25,6 +25,7 @@ contextBridge.exposeInMainWorld('pet', {
   seatMove: (x, y, ms) => ipcRenderer.invoke('seat-move', { x, y, ms }),
   zorder: (m) => ipcRenderer.invoke('zorder', m),
   shape: (m) => ipcRenderer.invoke('shape', m),
+  peekFollow: (m) => ipcRenderer.invoke('peek-follow', m),
   onWalkEnd: (fn) => ipcRenderer.on('walk-end', (_e, info) => fn(info)),
   onCommand: (fn) => ipcRenderer.on('bridge-cmd', (_e, msg) => fn(msg)),
   reply: (msg) => ipcRenderer.send('bridge-reply', msg)
