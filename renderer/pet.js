@@ -1413,17 +1413,18 @@ function syncPeekToTarget() {
   return true;
 }
 
-/* 把窗口裁成「露在目标窗口外面那一条」（SetWindowRgn）：
- *   形状外的部分不绘制（身体真的被那个窗口挡住，不靠层叠碰运气），
- *   也不收鼠标 —— 点击落到下面的目标窗口上，不会隔着被挡的身子误触；
+/* 把窗口裁成「露在目标窗口外面那一条」（SetWindowRgn）。
+ *   形状外的部分不绘制（被那个窗口挡住的身体真的没了），也不收鼠标 —— 点击落到下面的窗口上；
  *   形状内的头/手照常命中，所以露出来的部分还能点、还能拖。
- * 只把「要躲哪个矩形」告诉主进程，区域由主进程用实时 getBounds() 现算：
- * 我们自己的窗口一动，那边就重算，不会有旧坐标导致的错位。
- * 屏幕边缘是真裁切，不需要形状。 */
-function peekShape(force) {
+ *
+ * 只在「藏身姿态定型」那一刻算一次：主进程用当时的 getBounds() 把目标窗口边缘换算成局部区域。
+ * 之后窗口整体跟着目标窗口平移（左右上下都跟），两者相对位置恒定，
+ * 局部裁剪区就一直是准的 —— 不需要、也不该在移动过程中重算。
+ * 屏幕边缘是显示器真裁切，不用形状。 */
+function peekShape() {
   if (!window.pet || typeof window.pet.shape !== 'function') return;
   if (!peek.on || peek.screen || peek.hwnd == null) {
-    if (!peek.shapeOn) { peek.shapeKey = ''; return; }
+    if (!peek.shapeOn) return;
     peek.shapeOn = false;
     peek.shapeKey = '';
     try { window.pet.shape(); } catch (_) {}
@@ -1432,10 +1433,8 @@ function peekShape(force) {
   }
   const r = seat.rects.find((x) => x.id === peek.hwnd);
   if (!r) return;
-  const key = Math.round(r.x) + ',' + Math.round(r.y) + ',' + Math.round(r.w) + ',' + Math.round(r.h);
-  if (!force && key === (peek.shapeKey || '')) return;
-  peek.shapeKey = key;
   peek.shapeOn = true;
+  peek.shapeKey = Math.round(r.w) + 'x' + Math.round(r.h);
   try { window.pet.shape({ cut: { x: r.x, y: r.y, w: r.w, h: r.h }, slack: 8 }); } catch (_) {}
 }
 
@@ -1667,7 +1666,9 @@ function peekStart(anchor) {
   peek.positioned = false;
   peek.missAt = 0;
   peek.zAt = 0;
-  peek.shapeAt = 0;
+  peek.shapeStage = '';
+  peek.shapeDirty = false;
+  peek.shapeReadyAt = 0;
   peek.shapeKey = '';
   peek.shapeOn = false;
   peek.checked = false;
@@ -1763,11 +1764,23 @@ function updatePeek(dt, now) {
     if (seat.mode || panelOpen()) { peekStop('interrupt'); return; }
     syncPeekToTarget();
 
-    // 窗口形状只在「藏身到位那一刻」定一次：之后整个窗口跟着目标窗口平移，
-    // 局部裁剪区不再重算（重算就会追着跑、越追越错位）。
-    if (!peek.screen && peek.hwnd != null && peek.positioned && peek.stage !== 'in' && now - (peek.shapeAt || 0) > 120) {
-      peek.shapeAt = now;
-      peekShape();
+    // 裁剪只在两种情况下算一次：姿态阶段变了（窗口相对目标挪了内缩量），或目标改了尺寸。
+    // 纯跟随（左右上下平移）不重算 —— 相对位置没变，重算只会越算越偏。
+    if (!peek.screen && peek.hwnd != null && peek.positioned && peek.stage !== 'in') {
+      const r = seat.rects.find((x) => x.id === peek.hwnd);
+      const sizeKey = r ? Math.round(r.w) + 'x' + Math.round(r.h) : '';
+      if (peek.stage !== peek.shapeStage) {
+        peek.shapeStage = peek.stage;
+        peek.shapeDirty = true;
+        peek.shapeReadyAt = now + 340;      // 等窗口缓动落位再量
+      } else if (sizeKey && sizeKey !== peek.shapeKey) {
+        peek.shapeDirty = true;
+        peek.shapeReadyAt = now + 340;
+      }
+      if (peek.shapeDirty && now >= (peek.shapeReadyAt || 0)) {
+        peek.shapeDirty = false;
+        peekShape();
+      }
     }
 
     // 三段姿态权重：先伸手（gripW）→ 再探头（headW）→ 探出身（outW）

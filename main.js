@@ -646,20 +646,18 @@ ipcMain.handle('win-rects', () => ({ t: rectCache.t, wins: rectCache.wins || [] 
  *   形状外的部分不绘制（被窗口挡住的部分真的没了），也不接收鼠标（点击落到下面那个窗口上）；
  *   形状内的部分照常响应，所以露出来的头/手还能点、还能拖。
  *
- * 区域一律用主进程的实时 getBounds() 和「目标窗口的屏幕矩形」现算：
- * 渲染端只要告诉我们要躲哪个矩形（cut），窗口自己挪动时这里随手重算，
- * 不会出现「形状按旧坐标裁、和窗口差几十像素」的错位。
+ * 只算一次：进入藏身姿态那一刻，用当时的 getBounds() 把「目标窗口边缘在窗口里的位置」
+ * 换算成局部区域定下来。之后我们整个窗口跟着目标窗口平移（左右+上下），
+ * 两者的相对位置不变 → 局部裁剪区天然一直对齐，不需要也不应该再重算
+ * （重算就成了「追着窗口算」，一追就会抖、就会差几像素）。
+ * 只有姿态变了（窗口相对目标挪了内缩量）或目标窗口改了尺寸，才重算一次。
  * 传 {} 或 cut=null = 恢复整窗。 */
 let shapeCut = null;
 let shapeSlack = 8;
-let shapeAt = 0;
 let shapeLastRects = null;
 
-function applyShapeNow(force) {
+function applyShapeNow() {
   if (!win || win.isDestroyed()) return null;
-  const now = Date.now();
-  if (!force && now - shapeAt < 40) return null;
-  shapeAt = now;
   const b = win.getBounds();
   const W = b.width, H = b.height;
   let rects = [];
@@ -676,19 +674,6 @@ function applyShapeNow(force) {
     if (B < H) { const y = Math.max(0, B); rects.push({ x: 0, y, width: W, height: H - y }); }
   }
   if (!rects.length) rects = [{ x: 0, y: 0, width: W, height: H }];
-  // 只在「裁剪区相对窗口的位置」真的变了才动窗口区域：
-  // 跟随目标窗口时整个窗口平移，局部裁剪区不变 → 一次 setShape 都不发，
-  // 也就不会出现裁剪跟着追、越追越错位。差 1px 以内当没变。
-  const same = (a) => {
-    const q = shapeLastRects;
-    if (!q || q.length !== a.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      if (Math.abs(q[i].x - a[i].x) > 1 || Math.abs(q[i].y - a[i].y) > 1 ||
-          Math.abs(q[i].width - a[i].width) > 1 || Math.abs(q[i].height - a[i].height) > 1) return false;
-    }
-    return true;
-  };
-  if (!force && same(rects)) return null;
   shapeLastRects = rects;
   try { win.setShape(rects); } catch (e) { log('[shape] 失败 ' + e.message); return null; }
   return rects;
@@ -704,7 +689,7 @@ ipcMain.handle('shape', (_e, m) => {
   } : null;
   if (m && Number.isFinite(Number(m.slack))) shapeSlack = Math.max(0, Number(m.slack));
   if (!shapeCut) shapeLastRects = null;
-  const rects = applyShapeNow(true);
+  const rects = applyShapeNow();
   if (rects) {
     log('[shape] ' + (shapeCut
       ? 'cut=' + [Math.round(shapeCut.x), Math.round(shapeCut.y), Math.round(shapeCut.w), Math.round(shapeCut.h)].join(',')
@@ -723,14 +708,13 @@ ipcMain.handle('seat-move', (_e, o) => {
   const ms = Math.max(0, Math.min(800, Number(o && o.ms) || 0));
   if (seatTimer) { clearInterval(seatTimer); seatTimer = null; }
   const b = win.getBounds();
-  if (ms === 0) { win.setPosition(x, y); if (shapeCut) applyShapeNow(); return { ok: true, to: { x, y } }; }
+  if (ms === 0) { win.setPosition(x, y); return { ok: true, to: { x, y } }; }
   const t0 = Date.now();
   const step = () => {
     if (!win || win.isDestroyed()) { clearInterval(seatTimer); seatTimer = null; return; }
     const k = Math.min(1, (Date.now() - t0) / ms);
     const e = 1 - Math.pow(1 - k, 3);
     win.setPosition(Math.round(b.x + (x - b.x) * e), Math.round(b.y + (y - b.y) * e));
-    if (shapeCut) applyShapeNow();      // 窗口挪到哪，裁剪区就跟到哪
     if (k >= 1) { clearInterval(seatTimer); seatTimer = null; }
   };
   seatTimer = setInterval(step, 16);
