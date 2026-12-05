@@ -670,7 +670,10 @@ async function handle(cmd) {
     case 'bone.sample':
     case 'anim.list':
     case 'anim.play':
-    case 'anim.stop': {
+    case 'anim.stop':
+    case 'seat.state':
+    case 'seat.try':
+    case 'seat.stand': {
       const r = await callRenderer(cmd);
       return wrap(r.ok, r.result, r.error);
     }

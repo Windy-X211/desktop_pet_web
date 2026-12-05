@@ -791,13 +791,16 @@ let traceBuf = null;
  * 姿态是 normalized 骨骼上的加法层，权重独立，坐上去期间走路与待机动作被压住。
  */
 const SEAT = {
-  probePx: 72,      // 脚底到目标上边缘的探测半径（原版 24px 是按脚算的，这里放宽到 ~0.2m）
-  edgePx: 24,       // 屏幕左右边缘吸附距离
-  holdMs: 400,      // 拖拽时按住多久才允许坐
-  autoHoldMs: 800,  // 没拖拽时，脚停在边缘附近多久自己坐下
-  cooldownMs: 300,  // 脱开冷却
-  liftM: 0.10,      // 髋骨比坐面高多少（米）
-  lieLiftM: 0.13,   // 躺姿时身体中线比边沿高多少
+  probePx: 72,        // 脚底到目标上边缘的默认探测半径
+  bandUp: 200,        // 脚在边沿上方多少以内算「靠近」（约 0.55m，宽松）
+  bandDown: 80,       // 脚在边沿下方多少以内也算（落在窗口里一点没关系）
+  edgePx: 24,         // 屏幕左右边缘吸附距离
+  holdMs: 400,        // 拖拽时按住的判定（松手时用于「粘住」）
+  dragSnapMs: 220,    // 拖拽中在带内稳住这么久就自动吸附，不用松手
+  autoHoldMs: 800,    // 没拖拽时，脚停在边缘附近多久自己坐下
+  cooldownMs: 300,    // 脱开冷却
+  liftM: 0.10,        // 髋骨比坐面高多少（米）
+  lieLiftM: 0.13,     // 躺姿时身体中线比边沿高多少
   lieAfterMs: 60000
 };
 
@@ -820,6 +823,8 @@ const seat = {
   snooze: false,
   readyAt: 0,
   warnAt: 0,
+  hintAt: 0,
+  debug: null,
   sitAt: 0
 };
 
@@ -866,36 +871,42 @@ function feetScreen() {
   return best;
 }
 
-function findSeatCandidate() {
+function findSeatCandidate(band) {
   const b = seat.bounds, area = seat.area;
   if (!b || !area) return null;
+  const up = band != null ? band : SEAT.bandUp;
+  const down = band != null ? band : SEAT.bandDown;
   const f = feetScreen();
   if (!f) return null;
   const soul = 0.04 * pxPerMeter();          // 脚骨到脚底
   const sx = b.x + f.x, sy = b.y + f.y + soul;
+  seat.debug = { sx: Math.round(sx), sy: Math.round(sy), up, down, rects: seat.rects.length, nearest: null };
 
   let best = null;
-  let bestD = SEAT.probePx + 1;
+  let bestD = Infinity;
   for (const r of seat.rects) {
-    if (sx < r.x + 30 || sx > r.x + r.w - 30) continue;
-    const d = Math.abs(sy - r.y);
-    if (d < bestD) {
-      bestD = d;
-      best = { mode: 'window', target: r, edgeX: clamp(sx, r.x + 48, r.x + r.w - 48), edgeY: r.y };
+    if (sx < r.x + 12 || sx > r.x + r.w - 12) continue;
+    const d = sy - r.y;                      // 正数 = 脚在边沿下方
+    if (d < -up || d > down) continue;
+    if (Math.abs(d) < bestD) {
+      bestD = Math.abs(d);
+      best = { mode: 'window', target: r, edgeX: clamp(sx, r.x + 48, r.x + r.w - 48), edgeY: r.y, dist: Math.round(d) };
     }
   }
+  if (seat.debug) seat.debug.nearest = best ? best.dist : seat.debug.nearest;
   if (best) return best;
 
   const barY = area.y + area.height;
-  if (Math.abs(sy - barY) <= SEAT.probePx && sx > area.x && sx < area.x + area.width) {
-    return { mode: 'taskbar', target: { x: area.x, y: barY, w: area.width, h: 0 }, edgeX: clamp(sx, area.x + 48, area.x + area.width - 48), edgeY: barY };
+  const db = sy - barY;
+  if (db >= -up && db <= down && sx > area.x && sx < area.x + area.width) {
+    return { mode: 'taskbar', target: { x: area.x, y: barY, w: area.width, h: 0 }, edgeX: clamp(sx, area.x + 48, area.x + area.width - 48), edgeY: barY, dist: Math.round(db) };
   }
 
   if (settings.edgeHang !== false) {
     const hip = boneScreen('hips') || f;
     const hx = b.x + hip.x;
-    if (hx - area.x <= SEAT.edgePx) return { mode: 'edgeL', target: { x: area.x, y: area.y, w: 0, h: area.height }, edgeX: area.x, edgeY: area.y };
-    if (area.x + area.width - hx <= SEAT.edgePx) return { mode: 'edgeR', target: { x: area.x + area.width, y: area.y, w: 0, h: area.height }, edgeX: area.x + area.width, edgeY: area.y };
+    if (hx - area.x <= SEAT.edgePx) return { mode: 'edgeL', target: { x: area.x, y: area.y, w: 0, h: area.height }, edgeX: area.x, edgeY: area.y, dist: 0 };
+    if (area.x + area.width - hx <= SEAT.edgePx) return { mode: 'edgeR', target: { x: area.x + area.width, y: area.y, w: 0, h: area.height }, edgeX: area.x + area.width, edgeY: area.y, dist: 0 };
   }
   return null;
 }
@@ -965,7 +976,11 @@ function applySeatPosition(ms) {
     tx = seat.edge.x - h.x;
     ty = (seat.edge.y - SEAT.liftM * ppm) - h.y;
   }
-  try { window.pet.seatMove(Math.round(tx), Math.round(ty), ms); } catch (_) {}
+  try {
+    // 落座本来就有「坐下去」的落差，距离越远缓动越久，别一帧瞬移
+    const dist = Math.hypot(tx - b.x, ty - b.y);
+    window.pet.seatMove(Math.round(tx), Math.round(ty), Math.round(clamp(ms + dist * 0.28, ms, 380)));
+  } catch (_) {}
 }
 
 function seatSnap(cand) {
@@ -1000,6 +1015,25 @@ function seatStand(reason) {
   seat.snooze = true;                  // 刚站起来别立刻又被同一个边缘吸回去
   seat.cooldownUntil = Date.now() + SEAT.cooldownMs;
   seat.positioned = true;
+}
+
+/* 拖动到一半就吸附时，把「拖拽」状态一起收掉，否则窗口会继续跟着鼠标跑、和吸附打架 */
+function dropDrag() {
+  dragging = false;
+  dragMoved = 0;
+  lastScreen = null;
+  document.body.style.cursor = 'default';
+}
+
+/* 右键菜单 / 桥命令的兜底入口：附近找不到就直接说，找得到就坐 */
+function seatTry(force) {
+  if (!state.ready) return 'not-ready';
+  if (seat.mode) { seatStand('menu'); return 'stand'; }
+  refreshSeatGeom();
+  const c = findSeatCandidate(force ? 340 : undefined);
+  if (!c) { say('这附近没有可以坐的地方', 1600); return 'none'; }
+  seatSnap(c);
+  return 'sit';
 }
 
 function updateSeat(dt, now) {
@@ -1038,8 +1072,19 @@ function updateSeat(dt, now) {
 
   if (dragging && Date.now() >= seat.cooldownUntil) {
     seat.candidate = findSeatCandidate();
-    if (!seat.candidate) { seat.holdFrom = 0; seat.autoFrom = 0; }
-    else if (!seat.holdFrom) { seat.holdFrom = Date.now(); console.log('[seat] candidate ' + seat.candidate.mode); }
+    if (!seat.candidate) {
+      seat.holdFrom = 0;
+      seat.autoFrom = 0;
+    } else if (!seat.holdFrom) {
+      seat.holdFrom = Date.now();
+      console.log('[seat] candidate ' + seat.candidate.mode + ' d=' + seat.candidate.dist);
+      if (now - (seat.hintAt || 0) > 1500) { seat.hintAt = now; say('就坐这儿', 700); }
+    } else if (Date.now() - seat.holdFrom >= SEAT.dragSnapMs) {
+      // 拖拽中在带内稳住就磁吸上去，不用松手 —— 原版那种「拖到位再撒手」命中率太低
+      const c = seat.candidate;
+      dropDrag();
+      seatSnap(c);
+    }
   } else if (!dragging && Date.now() >= seat.cooldownUntil && !panelOpen()) {
     // 不拖也认：脚停在边缘附近一小会儿就自己坐下（正在迈步时不打断）
     const c = findSeatCandidate();
@@ -2070,6 +2115,7 @@ ctxmenu.addEventListener('click', (e) => {
   else if (act === 'anim') openAnimLib(ctxAt.x, ctxAt.y);
   else if (act === 'settings') togglePanel();
   else if (act === 'view') { resetView(); say('视角已重置', 1200); }
+  else if (act === 'sit') seatTry(true);
   else if (act === 'quit') window.pet.quit();
 });
 
@@ -2990,6 +3036,20 @@ window.pet.onCommand(async (msg) => {
 
       case 'setting.get':
         return reply(true, settings);
+
+      /* 坐窗口诊断：一条命令就能看到锚点算到哪、窗口矩形拿到几条、当前候选是什么 */
+      case 'seat.state':
+        return reply(true, {
+          mode: seat.mode, lying: seat.lying, pose: seat.poseIdx, w: +seat.w.toFixed(2),
+          bounds: seat.bounds, area: seat.area, rects: seat.rects.length,
+          candidate: seat.candidate ? { mode: seat.candidate.mode, dist: seat.candidate.dist } : null,
+          debug: seat.debug
+        });
+      case 'seat.try':
+        return reply(true, { result: seatTry(true) });
+      case 'seat.stand':
+        seatStand('cmd');
+        return reply(true, { ok: true });
 
       case 'setting.set': {
         const patch = msg.settings || msg;
