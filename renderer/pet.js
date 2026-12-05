@@ -1399,48 +1399,45 @@ function syncPeekToTarget() {
   }
   peek.missAt = 0;
   const ax = peek.side > 0 ? r.x + r.w : r.x;
-  if (Math.abs(ax - peek.anchorX) > 0.5) { peek.anchorX = ax; applyPeekPosition(0); }
+  const dx = ax - peek.anchorX;
+  if (Math.abs(dx) > 0.5) {
+    peek.anchorX = ax;
+    // 纯位移跟随：目标窗口横移多少，我们就横移多少。
+    // 不再重算「头该落在哪」（那条路径要经过骨骼投影，头一动就会吃掉一点位移，看着就松）。
+    if (peek.cmdX == null || peek.stage === 'in') {
+      applyPeekPosition(0);
+    } else {
+      peek.cmdX = Math.round(peek.cmdX + dx);
+      const yy = peek.cmdY != null ? peek.cmdY : Math.round(peekBounds().y);
+      try { window.pet.seatMove(peek.cmdX, yy, 0); } catch (_) {}
+    }
+  }
 }
 
 /* 把窗口裁成「露在目标窗口外面那一条」（SetWindowRgn）：
  *   形状外的部分不绘制（身体真的被那个窗口挡住，不靠层叠碰运气），
  *   也不收鼠标 —— 点击落到下面的目标窗口上，不会隔着被挡的身子误触；
  *   形状内的头/手照常命中，所以露出来的部分还能点、还能拖。
- * 只在窗口边缘藏身时用；屏幕边缘是显示器真裁切，不需要。 */
+ * 只把「要躲哪个矩形」告诉主进程，区域由主进程用实时 getBounds() 现算：
+ * 我们自己的窗口一动，那边就重算，不会有旧坐标导致的错位。
+ * 屏幕边缘是真裁切，不需要形状。 */
 function peekShape(force) {
   if (!window.pet || typeof window.pet.shape !== 'function') return;
-  const reset = (why) => {
+  if (!peek.on || peek.screen || peek.hwnd == null) {
     if (!peek.shapeOn) { peek.shapeKey = ''; return; }
     peek.shapeOn = false;
     peek.shapeKey = '';
     try { window.pet.shape(); } catch (_) {}
-    console.log('[peek] shape reset' + (why ? ' (' + why + ')' : ''));
-  };
-  if (!peek.on || peek.screen || peek.hwnd == null) return reset('');
-  const b = peekBounds();
+    console.log('[peek] shape reset');
+    return;
+  }
   const r = seat.rects.find((x) => x.id === peek.hwnd);
-  if (!b || !r) return reset('no-rect');
-  const W = Math.round(window.innerWidth), H = Math.round(window.innerHeight);
-  const slack = 8;                                        // 边线留 8px：手指扣边的那点厚度别被裁掉
-  const L = Math.round(r.x - b.x), R = Math.round(r.x + r.w - b.x);
-  const T = Math.round(r.y - b.y), B = Math.round(r.y + r.h - b.y);
-  const rects = [];
-  const lw = Math.min(L + slack, W);
-  if (lw > 0) rects.push({ x: 0, y: 0, width: lw, height: H });
-  const rx = Math.max(0, R - slack);
-  if (rx < W) rects.push({ x: rx, y: 0, width: W - rx, height: H });
-  if (T > 0) rects.push({ x: 0, y: 0, width: W, height: Math.min(T, H) });
-  if (B < H) { const y = Math.max(0, B); rects.push({ x: 0, y, width: W, height: H - y }); }
-  const key = rects.map((q) => q.x + ',' + q.y + ',' + q.width + ',' + q.height).join('|') + '@' + W + 'x' + H;
+  if (!r) return;
+  const key = Math.round(r.x) + ',' + Math.round(r.y) + ',' + Math.round(r.w) + ',' + Math.round(r.h);
   if (!force && key === (peek.shapeKey || '')) return;
-  // 目标窗口没压到我们身上 = 全窗，等于不用裁
-  if (!rects.length) return reset('free');
   peek.shapeKey = key;
   peek.shapeOn = true;
-  try {
-    window.pet.shape({ rects });
-    console.log('[peek] shape ' + key);
-  } catch (_) {}
+  try { window.pet.shape({ cut: { x: r.x, y: r.y, w: r.w, h: r.h }, slack: 8 }); } catch (_) {}
 }
 
 /* 藏身时的几何命中：露出来的头/手给一个圆形热区，不靠像素读回。
@@ -1458,10 +1455,9 @@ function peekHitAt(x, y) {
   };
   if (!(near('head', rh) || near('leftHand', rw) || near('rightHand', rw))) return false;
   if (!peek.screen && peek.hwnd != null) {
-    const b = peekBounds();
     const r = seat.rects.find((q) => q.id === peek.hwnd);
-    if (b && r) {
-      const sx = b.x + x, sy = b.y + y;
+    if (r) {
+      const sx = window.screenX + x, sy = window.screenY + y;
       if (sx >= r.x && sx <= r.x + r.w && sy >= r.y && sy <= r.y + r.h) return false;
     }
   }
@@ -1493,6 +1489,7 @@ function applyPeekPosition(ms) {
   }
   const tx = Math.round(peek.anchorX - anchorPx);
   peek.cmdX = tx;
+  peek.cmdY = Math.round(ty);
   try { window.pet.seatMove(tx, Math.round(ty), ms == null ? 320 : ms); } catch (_) {}
 }
 
@@ -1663,6 +1660,7 @@ function peekStart(anchor) {
   peek.lastE = 0;
   peek.badCount = 0;
   peek.cmdX = null;
+  peek.cmdY = null;
   peek.positioned = false;
   peek.missAt = 0;
   peek.zAt = 0;
@@ -1753,6 +1751,7 @@ function peekProbe() {
 
 function updatePeek(dt, now) {
   const on = settings.peekEdges !== false;
+  if (!peek.on && peek.shapeOn) peekShape(true);   // 兜底：任何路径没走 peekStop 也要把形状撤掉
   if (!on) { if (peek.on) peekStop('off'); peek.w = 0; return; }
 
   const tgt = peek.on ? 1 : 0;
@@ -1771,8 +1770,9 @@ function updatePeek(dt, now) {
       peek.zAt = now;
       try { window.pet.zorder({ below: peek.hwnd }); } catch (_) {}
     }
-    // 窗口形状跟着走：人一挪，露出来的那一条就变，120ms 内放过
-    if (!peek.screen && peek.hwnd != null && now - (peek.shapeAt || 0) > 120) {
+    // 窗口形状只在「藏身到位那一刻」定一次：之后整个窗口跟着目标窗口平移，
+// 局部裁剪区不再重算（重算就会追着跑、越追越错位）。
+    if (!peek.screen && peek.hwnd != null && peek.positioned && peek.stage !== 'in' && now - (peek.shapeAt || 0) > 120) {
       peek.shapeAt = now;
       peekShape();
     }
