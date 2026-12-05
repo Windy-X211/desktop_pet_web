@@ -4,7 +4,7 @@ import { VRMLoaderPlugin } from '@pixiv/three-vrm';
 import { VRMAnimationLoaderPlugin, createVRMAnimationClip } from '@pixiv/three-vrm-animation';
 import { restInfoFromVrm, createRetargeter } from './retarget.js';
 import { createMotionLayer } from './motion_layer.js';
-import { createHandFollow } from './hand_follow.js';
+import { createHandFollow, solveArm } from './hand_follow.js';
 
 /* ============================ 动作自匹配 ============================
  * BVH 动作文件（format: 'srcquat'）只存源骨架自己的旋转，跟模型无关；
@@ -1389,10 +1389,12 @@ function syncPeekToTarget() {
 }
 
 /* 定位：按阶段换锚点 ——
- *   in   ：按髋，整个人退到边外（这时什么都看不见，才叫「先躲进去」）
- *   grip ：按双手，双手落在边线上（两只手在同一条竖线上，靠手位对齐，不靠角度猜）
- *   peek ：仍按双手，手不离开边线，头靠前倾探进来
- *   out  ：按头，头心挪到边线内侧一大截 */
+ *   in  ：按髋，整个人退到边外（这时什么都看不见，才叫「先躲进去」）
+ *   grip：按头，头心落到边线内侧一点点，身子还在边外 —— 伸手抓边发生在这里
+ *   peek：仍按头，头探得更进来一点
+ *   out ：按头，头再往里挪一大截
+ * 手不再参与定位：手是 IK 直接打到边线上的（见 peekArms），
+ * 用「手位反推窗口」会把手差/臂长误差全部算到窗口上，越校正越飘。 */
 function applyPeekPosition(ms) {
   const b = peekBounds();
   if (!b) return;
@@ -1403,92 +1405,129 @@ function applyPeekPosition(ms) {
   if (peek.stage === 'in') {
     const hp = boneScreen('hips');
     if (!hp) return;
-    anchorPx = hp.x - inward * 0.80 * half;      // 髋退到边外 0.8 个半身宽
+    anchorPx = hp.x - inward * 0.62 * half;      // 髋退到边外 0.62 个半身宽
   } else {
-    // grip / peek / out 三个阶段都按双手定位：手一直压在边线上，露头只靠上身多折一点
-    const l = boneScreen('leftHand'), r = boneScreen('rightHand');
-    const hx = l && r ? (l.x + r.x) * 0.5 : (l || r || {}).x;
-    if (hx == null) return;
-    anchorPx = hx;
+    const hd = boneScreen('head');
+    if (!hd) return;
+    const inset = (peek.stage === 'out' ? 0.62 : 0.22) * half;
+    anchorPx = hd.x - inward * inset;            // 头心落在边线内侧
   }
   const tx = Math.round(peek.anchorX - anchorPx);
   peek.cmdX = tx;
   try { window.pet.seatMove(tx, Math.round(ty), ms == null ? 320 : ms); } catch (_) {}
 }
 
-/* 每帧伺服：把两只手「对齐成一条竖线」并压到边线上。
- * 手的 x 由手臂摆角决定，而两条手臂的 raw 值在世界里的转动方向相反，
- * 所以同时给两个 raw 加同一个增量，两只手就会一起往同一侧收 —— 差值会收敛。 */
+/* 逐帧伺服：只干一件事 —— 把「头」钉在边线内侧固定的内缩量上。
+ * 探头过程中重心会变，头会自己往屏内/屏外飘，这里每 50ms 拉一次。 */
 function peekServo(now) {
-  if (peek.stage !== 'grip' && peek.stage !== 'peek' && peek.stage !== 'out') return;
-  if (!peek.positioned) return;
-  const l = boneScreen('leftHand'), r = boneScreen('rightHand');
-  if (!l || !r) return;
-  if (now >= (peek.adjAt || 0)) {
-    peek.adjAt = now + 50;
-    const e = r.x - l.x;                       // >0：右手更靠屏内
-    // 方向自检：连续几拍误差还在变大，说明增益符号反了，翻一次并把伺服角归零重来
-    if (Math.abs(e) > Math.abs(peek.lastE || 0) + 0.2) peek.badCount = (peek.badCount || 0) + 1;
-    else peek.badCount = 0;
-    peek.lastE = e;
-    if (peek.badCount > 6) {
-      peek.adjSign = -(peek.adjSign || 1);
-      peek.adj.left = 0; peek.adj.right = 0; peek.badCount = 0;
-      console.log('[peek] 手对齐方向反了，翻转伺服符号');
-    }
-    if (Math.abs(e) > 0.4) {
-      const step = clamp(e * 0.3, -3.5, 3.5) * (peek.adjSign || 1);
-      peek.adj.left = clamp(peek.adj.left + step, -40, 40);
-      peek.adj.right = clamp(peek.adj.right + step, -40, 40);
-    }
-  }
-  const hx = (l.x + r.x) * 0.5;
-  const want = Math.round(peek.anchorX - hx);
-  const cur = peek.cmdX != null ? peek.cmdX : Math.round(peekBounds().x);
-  if (Math.abs(want - cur) > 0.8) {
+  if (peek.stage === 'in' || !peek.positioned) return;
+  if (now < (peek.adjAt || 0)) return;
+  peek.adjAt = now + 50;
+  const b = peekBounds();
+  const hd = boneScreen('head');
+  if (!b || !hd) return;
+  const half = peek.half || bodyHalfPx();
+  const inward = -peek.side;
+  const inset = (peek.stage === 'out' ? 0.62 : 0.22) * half;
+  const want = Math.round(peek.anchorX - (hd.x - inward * inset));
+  const cur = peek.cmdX != null ? peek.cmdX : Math.round(b.x);
+  if (Math.abs(want - cur) > 1) {
     peek.cmdX = want;
-    try { window.pet.seatMove(want, Math.round(peekBounds().y), 0); } catch (_) {}
+    try { window.pet.seatMove(want, Math.round(b.y), 0); } catch (_) {}
   }
 }
 
-/* 藏身姿势 = 「侧身躲在墙后 → 伸手抓边 → 探头」。
- * 侧身后模型朝向屏内，所以「手臂前伸」= 绕世界 Z 轴摆到水平（armRaise 那条通路），
- * 不是 armSwing（armSwing 绕世界 X，侧身之后那是往观众方向甩）。
- * 两条手臂摆到接近同一水平线、肘部一上一下错开，两个手就落在同一条竖线上。 */
-function peekPose() {
-  const near = peek.side < 0 ? 'right' : 'left';
+/* ---- 抓边的手：直接把两只手 IK 到边线上 ----
+ * 定位只保证「头」的位置，手要落在哪儿由这里算：边线在窗口内的像素 x ，
+ * 一上一下两个高度都在身体前方 20cm 处，于是手天然「在身体前、一上一下、连成竖线」。 */
+const _pkA = new THREE.Vector3();
+const _pkB = new THREE.Vector3();
+const _pkC = new THREE.Vector3();
+const _pkD = new THREE.Vector3();
+
+function screenToWorldPx(px, py, out) {
+  const ndcX = (px / window.innerWidth) * 2 - 1;
+  const ndcY = -(py / window.innerHeight) * 2 + 1;
+  _pkD.set(ndcX, ndcY, 0.5).unproject(camera).sub(camera.position).normalize();
+  const fwd = camera.getWorldDirection(_pkC);
+  const denom = _pkD.dot(fwd);
+  const t = Math.abs(denom) > 1e-3 ? _pkA.copy(camTarget).sub(camera.position).dot(fwd) / denom : 5;
+  return out.copy(camera.position).addScaledVector(_pkD, Math.max(0.2, t));
+}
+
+/* 掌面摆正：手指朝下（沿边线），掌心的法线水平朝屏外 —— 手掌平面与竖边线平行 */
+function orientPalm(side, w) {
+  const n = NORM.get(side + 'Hand');
+  if (!n || w <= 0.02) return;
+  n.updateWorldMatrix(true, true);
+  const q = n.getWorldQuaternion(new THREE.Quaternion());
+  const curY = new THREE.Vector3(0, 1, 0).applyQuaternion(q);
+  const curZ = new THREE.Vector3(0, 0, 1).applyQuaternion(q);
+  const down = new THREE.Vector3(0, -1, 0);
+  const qa = new THREE.Quaternion().setFromUnitVectors(curY, down);
+  const q1 = qa.clone().multiply(q);
+  const nz = curZ.applyQuaternion(qa).normalize();
+  const hint = new THREE.Vector3(-(-peek.side), 0, 0);      // 掌心朝屏外
+  const p1 = nz.addScaledVector(down, -nz.dot(down));
+  const p2 = hint.addScaledVector(down, -hint.dot(down));
+  let q2 = q1;
+  if (p1.lengthSq() > 1e-6 && p2.lengthSq() > 1e-6) {
+    p1.normalize(); p2.normalize();
+    let ang = Math.acos(clamp(p1.dot(p2), -1, 1));
+    if (new THREE.Vector3().crossVectors(p1, p2).dot(down) < 0) ang = -ang;
+    q2 = new THREE.Quaternion().setFromAxisAngle(down, ang).multiply(q1);
+  }
+  q2.slerp(q, 1 - w);                                      // 按权重混回原朝向
+  const pq = n.parent.getWorldQuaternion(new THREE.Quaternion());
+  n.quaternion.copy(pq.clone().invert().multiply(q2)).normalize();
+  n.updateWorldMatrix(false, true);
+}
+
+function peekArms(w) {
+  if (!vrm || !NORM.get('leftHand') || w <= 0.02) return;
+  const b = peekBounds();
+  const ch = boneScreen('chest');
+  const hp = boneScreen('hips');
+  if (!b || !ch || !hp) return;
+  const edgePx = peek.anchorX - b.x;                 // 边线在窗口内的像素 x
+  const upY = ch.y - 2;                              // 上手：胸口高度
+  const loY = Math.max(hp.y + 8, upY + 76);          // 下手：髋高度，至少再低 76px
+  const near = peek.side < 0 ? 'right' : 'left';     // 靠边那只手抓得高
   const far = near === 'left' ? 'right' : 'left';
-  const g = peek.gripW;      // 手前伸
-  const hw = peek.headW;     // 探头
-  const ow = peek.outW || 0; // 探出身（比探头再多折一点，手不离线）
+  const tUp = screenToWorldPx(edgePx, upY, new THREE.Vector3());
+  const tLo = screenToWorldPx(edgePx, loY, new THREE.Vector3());
+  const fwd = camera.getWorldDirection(_pkC).normalize().multiplyScalar(-0.20);   // 手在身体前面
+  tUp.add(fwd); tLo.add(fwd);
+  solveArm(near, tUp, w, vrm, NORM, true);
+  solveArm(far, tLo, w, vrm, NORM, true);
+  orientPalm(near, w);
+  orientPalm(far, w);
+}
+
+/* 藏身姿势：身体和屏幕平行（正面朝观众），整身歪向屏内一侧把头露出去。
+ * 手不在这里摆 —— 由 peekArms 的 IK 直接打到边线上，一上一下、都在身体前面，
+ * 因此不会出现「手高过头」或两只手前后错开。 */
+function peekPose() {
   const inward = -peek.side;
-  // armRaise 内部：左臂按 +θ、右臂按 -θ 绕世界 Z 转；要让手都朝 +X，右臂要传负值
-  const raise = (deg) => inward > 0 ? deg : -deg;
-  const yawLook = peek.side < 0 ? -52 : 52;   // 侧脸转回来对着观众
-  // 逐帧伺服量（度）：把两只手拉到同一条竖线上，见 peekServo
-  const raw = { left: 0, right: 0 };
-  raw[near] = raise(102) * g;
-  raw[far] = raise(74) * g;
-  raw.left += peek.adj.left * g;
-  raw.right += peek.adj.right * g;
+  const hw = peek.headW;          // 探头
+  const ow = peek.outW || 0;      // 再探出去一点
+  // 绕 Z：负值 = 往 +X 倒；总倾角按权重长到 36°，分摊到脊柱各节
+  const total = (10 + 26 * hw + 8 * ow) * -inward;
+  const roll = (k) => total * k;
   return {
     bones: [
-      ['leftUpperLeg', -3, 0, 0], ['rightUpperLeg', 2, 0, 0],
-      ['leftLowerLeg', 7, 0, 0], ['rightLowerLeg', 4, 0, 0],
-      ['leftFoot', 2, 0, 0], ['rightFoot', 1, 0, 0],
-      // 探头：脊柱往屏内折，头再补一段，同时把脸扭回观众这边
-      ['spine', 17 * hw + 10 * ow, 0, 0],
-      ['chest', 10 * hw + 6 * ow, 0, 0],
-      ['upperChest', 4 * hw + 2 * ow, 0, 0],
-      ['neck', 2 * hw, yawLook * 0.35 * hw, 0],
-      ['head', -3 * hw, yawLook * hw, 0],
-      // 肘：近侧手稍直（抓得高），远侧手折得多一点（抓得低）
-      [near + 'LowerArm', -10 * g, 0, 0],
-      [far + 'LowerArm', -38 * g, 0, 0]
+      ['hips', 0, 0, roll(0.14)],
+      ['spine', 0, 0, roll(0.30)],
+      ['chest', 0, 0, roll(0.24)],
+      ['upperChest', 0, 0, roll(0.12)],
+      ['neck', 0, 0, roll(0.10)],
+      ['head', 3 * hw, 0, roll(0.10)],
+      ['leftUpperLeg', -2, 0, 0], ['rightUpperLeg', 2, 0, 0],
+      ['leftLowerLeg', 6, 0, 0], ['rightLowerLeg', 4, 0, 0],
+      ['leftFoot', 2, 0, 0], ['rightFoot', 1, 0, 0]
     ],
     armSwing: 0,
-    // 两只手都前伸，一高一低；左右差由伺服角抹平，连线就是一条竖线
-    armRaise: { left: raw.left, right: raw.right }
+    armRaise: { left: 0, right: 0 }   // 手臂交给 IK
   };
 }
 
@@ -1513,15 +1552,15 @@ function peekStart(anchor) {
   peek.positioned = false;
   peek.checked = false;
   peek.half = bodyHalfPx();                 // 半身宽必须在正面站姿下量，侧身之后量不准
-  peek.yaw = (anchor.side < 0 ? 1 : -1) * Math.PI / 2;   // 侧身朝屏内
+  peek.yaw = 0;                             // 身体与屏幕平行，不侧身
   peek.stageAt = performance.now() + 560;   // 缩出去这一段
   peek.posAt = 0;
   peek.nearFrom = 0;
   stopWalk();
   if (brain.current) { brain.current = null; brain.fading.length = 0; }
-  turnTo(peek.yaw, 0.5);
+  turnTo(0, 0.35);
   applyPeekPosition(420);                   // 第一步：整体退到边线外（这时屏幕上看不见人）
-  console.log('[peek] in side=' + anchor.side + ' screen=' + anchor.screen + ' yaw=' + peek.yaw.toFixed(2));
+  console.log('[peek] in side=' + anchor.side + ' screen=' + anchor.screen);
   return true;
 }
 
@@ -1578,7 +1617,12 @@ function peekProbe() {
     stage: peek.stage,
     head: rel('head'), leftHand: rel('leftHand'), rightHand: rel('rightHand'), hips: rel('hips'),
     handDx: (rel('rightHand') != null && rel('leftHand') != null) ? rel('rightHand') - rel('leftHand') : null,
-    adj: { left: +(peek.adj.left || 0).toFixed(1), right: +(peek.adj.right || 0).toFixed(1), sign: peek.adjSign }
+    handGapY: (() => {
+      const l = boneScreen('leftHand'), r = boneScreen('rightHand'), hd = boneScreen('head');
+      if (!l || !r || !hd) return null;
+      return { dy: Math.round(Math.max(l.y, r.y) - Math.min(l.y, r.y)), headAbove: Math.round(hd.y - Math.min(l.y, r.y)) };
+    })(),
+    adj: { left: +(peek.adj.left || 0).toFixed(1), right: +(peek.adj.right || 0).toFixed(1) }
   };
 }
 
@@ -1604,28 +1648,13 @@ function updatePeek(dt, now) {
     peek.headW += (hT - peek.headW) * Math.min(1, dt / 0.30);
     peek.outW += (oT - peek.outW) * Math.min(1, dt / 0.35);
 
-    peekServo(now);                           // 把手对齐成竖线并压到边线上（grip 之后才生效）
+    peekServo(now);                           // 把头钉在边线内侧（grip 之后才生效）
 
-    // 手臂伸到位之前不动窗口：这时按手定位量到的是还没抬起来的手
+    // 手伸到位之前不动窗口：这时手还没伸出来，按头定位会把身子提前拖进来
     if (peek.stage === 'grip' && peek.posAt && now >= peek.posAt) {
-      if (!peek.checked) {
-        peek.checked = true;
-        const hp = boneScreen('hips'), l = boneScreen('leftHand'), r = boneScreen('rightHand');
-        if (hp && l && r) {
-          const inward = -peek.side;
-          const dh = ((l.x + r.x) * 0.5 - hp.x) * inward;
-          if (dh < 4) {                       // 手没朝屏内 → 侧身朝反了
-            peek.yaw = -peek.yaw;
-            turnTo(peek.yaw, 0.45);
-            peek.posAt = now + 480;
-            console.log('[peek] 朝向反了，翻转 yaw → ' + peek.yaw.toFixed(2));
-            return;
-          }
-        }
-      }
       peek.posAt = 0;
       peek.positioned = true;
-      applyPeekPosition(300);                 // 第二步：按双手把两只手压到边线上
+      applyPeekPosition(300);                 // 第二步：按头把脑袋挪到边线内侧
     }
 
     if (now >= peek.stageAt) {
@@ -2512,6 +2541,8 @@ function loop(now) {
       pointerWorld: hoverPoint.inside ? pointerWorld : null,
       blocked: dragging || orbiting || panelOpen()
     });
+    // 藏身抓边：两只手直接 IK 到边线上（必须压在 handFollow 之后、vrm.update 之前）
+    if (peek.on && peek.gripW > 0.02) peekArms(peek.gripW);
     vrm.update(dt);
     updateStreamFade(dt);
     applyStreamOverrides();
