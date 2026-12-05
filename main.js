@@ -641,6 +641,66 @@ function stopRectScan() {
 
 ipcMain.handle('win-rects', () => ({ t: rectCache.t, wins: rectCache.wins || [] }));
 
+/* ---------------- 窗口 z-order：把桌宠压到别的窗口下面 ----------------
+ * 「躲到窗口后面」必须真的被那个窗口挡住，否则身体是画在它上面的。
+ * Electron 没有「插到某个外部窗口下方」的 API，用一个编译出来的小 exe 调
+ * SetWindowPos(self, target, …, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)。
+ * 前置条件：自身窗口必须先摘掉 WS_EX_TOPMOST（由 setAlwaysOnTop(false) 完成）。
+ */
+const zorderPath = path.join(ROOT, 'tools', 'zorder.exe');
+let zorderExeReady = null;
+let zorderTarget = 0;      // 当前压在哪个 hwnd 下面（0 = 没压）
+
+function ensureZorderExe() {
+  const cs = path.join(ROOT, 'tools', 'zorder_src.cs');
+  if (!fs.existsSync(cs)) return null;
+  if (fs.existsSync(zorderPath) && fs.statSync(zorderPath).mtimeMs >= fs.statSync(cs).mtimeMs) return zorderPath;
+  if (!fs.existsSync(CSC)) { log('[zorder] 没有 csc，躲窗口后面不可用'); return null; }
+  try {
+    const r = require('child_process').spawnSync(CSC,
+      ['/nologo', '/target:exe', '/optimize+', '/out:' + zorderPath, cs], { windowsHide: true, encoding: 'utf8' });
+    if (r.status === 0 && fs.existsSync(zorderPath)) { log('[zorder] 已编译 zorder.exe'); return zorderPath; }
+    log('[zorder] csc 编译失败 ' + String(r.stderr || r.stdout || '').slice(0, 200));
+  } catch (e) { log('[zorder] csc 调用失败 ' + e.message); }
+  return null;
+}
+
+function hwndOf(w) {
+  try {
+    const b = w.getNativeWindowHandle();
+    return b.length >= 8 ? Number(b.readBigUInt64LE(0)) : b.readUInt32LE(0);
+  } catch (_) { return 0; }
+}
+
+function zorderPushBelow(target) {
+  if (!win || win.isDestroyed() || !target) return { ok: false, error: 'no window' };
+  if (zorderExeReady === null) zorderExeReady = ensureZorderExe();
+  if (!zorderExeReady) return { ok: false, error: 'no exe' };
+  const self = hwndOf(win);
+  if (!self) return { ok: false, error: 'no hwnd' };
+  try {
+    const r = require('child_process').spawnSync(zorderExeReady, [String(self), String(target)],
+      { windowsHide: true, encoding: 'utf8', timeout: 2000 });
+    zorderTarget = target;
+    if (r.status !== 0) log('[zorder] SetWindowPos 失败 code=' + r.status);
+    return { ok: r.status === 0, code: r.status, self, target };
+  } catch (e) { return { ok: false, error: e.message }; }
+}
+
+ipcMain.handle('zorder', (_e, m) => {
+  if (!win || win.isDestroyed()) return { ok: false, error: 'no window' };
+  if (m && m.restore) {
+    zorderTarget = 0;
+    if (settings.alwaysOnTop) win.setAlwaysOnTop(true, 'screen-saver');
+    return { ok: true, restored: true, onTop: !!settings.alwaysOnTop };
+  }
+  const target = Number(m && m.below) || 0;
+  if (!target) return { ok: false, error: 'bad hwnd' };
+  // 必须先在系统层面去掉置顶，否则 SetWindowPos 插不到普通窗口后面
+  if (settings.alwaysOnTop) win.setAlwaysOnTop(false);
+  return zorderPushBelow(target);
+});
+
 /* 吸附定位：把窗口缓动到目标坐标（对应原版 snapSmoothingTime = 0.12s） */
 let seatTimer = null;
 ipcMain.handle('seat-move', (_e, o) => {

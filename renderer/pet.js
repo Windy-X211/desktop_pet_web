@@ -1607,6 +1607,11 @@ function peekStart(anchor) {
 function peekStop(reason) {
   if (!peek.on) return;
   console.log('[peek] stop (' + (reason || '') + ')');
+  // 之前压到了别的窗口下面，出来要把置顶还回去
+  if (!peek.screen && peek.hwnd != null) {
+    try { window.pet.zorder({ restore: true }); } catch (_) {}
+  }
+  peek.zAt = 0;
   peek.on = false;
   peek.w = 0;
   peek.gripW = 0;
@@ -1679,6 +1684,13 @@ function updatePeek(dt, now) {
     // 坐上别的地方 / 打开面板：立刻出来（dragging 不判 —— 右键菜单后 drag 状态可能还挂着，会把藏身立刻打断）
     if (seat.mode || panelOpen()) { peekStop('interrupt'); return; }
     syncPeekToTarget();
+
+    // 窗口边缘：真的把自己的窗口压到那个窗口下面，身体才会被它挡住
+    // （必须每 0.6s 重推一次：用户点一下那个窗口，z-order 就变了）
+    if (!peek.screen && peek.hwnd != null && peek.gripW > 0.4 && now - (peek.zAt || 0) > 600) {
+      peek.zAt = now;
+      try { window.pet.zorder({ below: peek.hwnd }); } catch (_) {}
+    }
 
     // 三段姿态权重：先伸手（gripW）→ 再探头（headW）→ 探出身（outW）
     const gT = peek.stage === 'in' ? 0 : 1;
