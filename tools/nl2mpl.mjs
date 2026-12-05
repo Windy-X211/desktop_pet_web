@@ -8,6 +8,8 @@
 //
 //   node tools/nl2mpl.mjs "做一个挥手打招呼的三秒动画"                    # agent 简报
 //   node tools/nl2mpl.mjs --submit mpl/wave.mpl --play                   # 校验并播放
+//   node tools/nl2mpl.mjs --submit - --play < wave.mpl                   # 正文走 stdin，落盘到 mpl/gen_<hash>.mpl
+//   node tools/nl2mpl.mjs --text "<MPL 正文>" --play                     # 正文当参数直传（短脚本）
 //   node tools/nl2mpl.mjs --check mpl/wave.mpl                           # 只校验
 //   node tools/nl2mpl.mjs "..." --api ollama --model qwen2.5:7b --play
 //   node tools/nl2mpl.mjs "..." --api openai --base https://api.openai.com/v1 --key sk-xxx --model gpt-4o-mini
@@ -61,11 +63,13 @@ const SHOW = !!arg('show');
 const USAGE = `用法:
   node tools/nl2mpl.mjs "<自然语言描述>" [--out mpl/x.mpl]         # agent 模式：输出任务简报，由上层 AI 自己写 MPL
   node tools/nl2mpl.mjs --submit mpl/x.mpl [--play]               # 校验（+播放）上层 AI 写好的脚本
+  node tools/nl2mpl.mjs --submit - [--play]                       # 同上，但 MPL 正文从 stdin 传入
+  node tools/nl2mpl.mjs --text "<MPL 正文>" [--play]              # 同上，正文当参数传（短脚本用）
   node tools/nl2mpl.mjs --check mpl/x.mpl                         # 只校验
   node tools/nl2mpl.mjs "<描述>" --api ollama|openai [--base --model --key]   # 走外部模型
 参数也可预设：环境变量 MPL_API/MPL_BASE/MPL_MODEL/MPL_KEY，或 config.json 的 "mpl" 段`;
 
-if (!PROMPT && !CHECK && !SUBMIT) {
+if (!PROMPT && !CHECK && !SUBMIT && !arg('text')) {
   console.error(USAGE);
   process.exit(1);
 }
@@ -184,7 +188,35 @@ const strip = (t) =>
 
 /* ------------------------------------------------------------------ 主流程 */
 
-const target = SUBMIT || CHECK;
+// 内容直传：--submit -（stdin）或 --text "<MPL 源码>"，落盘后再校验/播放
+async function materialize() {
+  let text = null;
+  if (arg('text')) {
+    text = String(arg('text'));
+  } else if (SUBMIT === '-') {
+    text = await new Promise((res) => {
+      let s = '';
+      process.stdin.setEncoding('utf8');
+      process.stdin.on('data', (d) => (s += d));
+      process.stdin.on('end', () => res(s));
+    });
+  }
+  if (text == null) return null;
+
+  text = text.replace(/^\uFEFF/, '').replace(/^\s*```[a-zA-Z]*\s*/, '').replace(/```\s*$/, '').trim() + '\n';
+  if (!text.trim()) {
+    console.error('[nl2mpl] 收到空内容');
+    process.exit(1);
+  }
+  const file = OUT || path.join('mpl', 'gen_' + createHash('md5').update(text).digest('hex').slice(0, 8) + '.mpl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text, 'utf8');
+  console.log(`[nl2mpl] 已保存到 ${file}（${text.length} 字节）`);
+  return file;
+}
+
+const inlineFile = await materialize();
+const target = inlineFile || SUBMIT || CHECK;
 
 // 1) 校验 / 播放：上层 AI 或外部模型写好的脚本走这里
 if (target) {
@@ -209,7 +241,9 @@ if (API === 'agent') {
   console.log(`[MPL 任务简报]
 动作描述：${PROMPT}
 建议输出：${outFile}
-写完后：node tools/nl2mpl.mjs --submit ${outFile}${PLAY ? ' --play' : ''}
+写完后二选一：
+  A. 存文件：node tools/nl2mpl.mjs --submit ${outFile}${PLAY ? ' --play' : ''}
+  B. 直传正文：node tools/nl2mpl.mjs --text "<MPL 正文>"${PLAY ? ' --play' : ''}   （长脚本建议 --submit - 走 stdin）
 （--submit 用编译器自己的解析器校验语法与 IK 可达性，报 "欠 xx mm" 说明姿势数值不合理，改数值再提交）
 
 ${SYSTEM.replace(/^你是 MPL（Motion Pose Language）的编译器前端。[^\n]*\n\n?/, '')}`);
