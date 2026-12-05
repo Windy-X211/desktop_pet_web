@@ -1,0 +1,13 @@
+{
+  "scale": 1,
+  "idleInterval": 12,
+  "transitionMs": 1200,
+  "fpsLimit": 60,
+  "alwaysOnTop": true,
+  "followMouse": true,
+  "walk": false,
+  "model": "E:\\vrm模型\\镇海_20261205_001\\镇海_裙摆修正.vrm",
+  "modelDir": "E:\\vrm模型",
+  "animDir": "E:\\3d-animations\\bvh_stream",
+  "vrmaDir": "E:\\3d-animations\\vrma"
+}

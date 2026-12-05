@@ -1,0 +1,14 @@
+# 依赖与运行期产物
+node_modules/
+__pycache__/
+*.py[cod]
+
+# Electron 用户配置 / 缓存
+userdata/
+
+# 日志与运行状态
+*.log
+*.log.*
+_runtime.json
+
+.pytest_cache/

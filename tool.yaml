@@ -1,0 +1,211 @@
+identity:
+  name: "desktop_pet_web"
+description: |
+  控制 Electron + three.js 的 VRM 桌宠（独立进程，Web 渲染，不依赖 Live2D）。
+
+  常用流程：先 launch 启动 → info/action_list/expression_list 摸清可用动作与表情 →
+  say / action_play / stream_start 驱动动作台词 → 不用时 stop。
+
+  操作分组：
+  1. 进程：launch / stop / restart / status / preflight
+     - launch 幂等：已在运行就直接返回现状（pid、端口、模型），force=true 才重开
+     - 端口默认读 config.json（tcp 8766），被别的实例占用时自动换一个空闲端口，不会顶掉别人的桌宠
+     - status 顺带返回可复制的启动命令行（command 字段）
+  2. 查询：info / state / bone_list / bone_sample / region_list
+  3. 说话：say（气泡台词，不是 TTS，无声音）
+  4. 动作：action_list / action_play   ← 程序化动作，见 action_list 返回的 items
+  5. 表情：expression_list / expression_set（权重 0~1）
+  6. 流式动作（高频）：stream_start / stream_append / stream_stop
+     - params 与 values 要等长；params 写法：head.rotation.y（人形别名）、真实骨骼名+轴、morph:happy
+  7. 交互：touch（触发热区）、hit_probe（某点是否可点）、walk / walk_enable（自动漫步）、
+     view_set / view_reset / view_get（轨道视角）、life_enable（待机大脑开关）
+  8. 设置与模型：setting_get / setting_set（缩放、待机间隔、过渡、帧率、置顶、视线跟随、漫步）、
+     model（切换 .vrm，落盘后自动重启）
+  9. anim_list / anim_play / anim_stop：动画库（BVH 帧数据 .json 与 VRMA 两套库，
+     anim_play 用 source=bvh|vrma 指定；目录在桌宠右键菜单「动画库」里选）
+  10. trace_start / trace_get：调试用，按帧记录动作层角度/权重，查姿态瞬跳
+  11. raw：直接透传任意桌宠协议命令，参数用 args 传（调试用）
+
+  【注意】say 只出字幕不出声音；speak（TTS）在本体里还没接线，会返回 not wired。
+  【注意】launch 后模型加载需要几秒，期间 action_play 可能报 no model；稍等再调 info 确认。
+
+parameters:
+  - name: "action"
+    type: string
+    required: true
+    description: "操作类型"
+    enum:
+      - "preflight"
+      - "launch"
+      - "stop"
+      - "restart"
+      - "status"
+      - "info"
+      - "state"
+      - "bone_list"
+      - "bone_sample"
+      - "region_list"
+      - "say"
+      - "action_list"
+      - "action_play"
+      - "expression_list"
+      - "expression_set"
+      - "stream_start"
+      - "stream_append"
+      - "stream_stop"
+      - "touch"
+      - "hit_probe"
+      - "walk"
+      - "walk_enable"
+      - "view_get"
+      - "view_set"
+      - "view_reset"
+      - "life_enable"
+      - "setting_get"
+      - "setting_set"
+      - "model"
+      - "anim_list"
+      - "anim_play"
+      - "anim_stop"
+      - "trace_start"
+      - "trace_get"
+      - "raw"
+
+  - name: "force"
+    type: boolean
+    required: false
+    description: "launch 专用：true=已在运行也杀掉重开。默认 false（复用现有窗口）"
+
+  - name: "restart"
+    type: boolean
+    required: false
+    description: "launch 别名：true 等价 force=true"
+
+  - name: "text"
+    type: string
+    required: false
+    description: "say 专用：气泡里要显示的台词"
+  - name: "duration_ms"
+    type: integer
+    required: false
+    description: "say 专用：气泡停留毫秒，默认 3200"
+
+  - name: "name"
+    type: string
+    required: false
+    description: "动作名（action_play）、表情名（expression_set）、骨骼名（bone_sample）、动画名（anim_play），也是 touch 的热区 id 的别名"
+  - name: "action_name"
+    type: string
+    required: false
+    description: "action_play 专用：动作名（与 name 等价，如 greet / nod / sway / pat）"
+  - name: "expression"
+    type: string
+    required: false
+    description: "expression_set 专用：表情名（如 happy / sad / relaxed）"
+  - name: "weight"
+    type: number
+    required: false
+    description: "expression_set 专用：权重 0~1，默认 1"
+
+  - name: "source"
+    type: string
+    required: false
+    description: "anim_play 专用：动画库来源 \"bvh\"（json 帧数据）或 \"vrma\"（.vrma）。省略则沿用界面上一次的选择"
+    enum: ["bvh", "vrma"]
+  - name: "n"
+    type: integer
+    required: false
+    description: "trace_get 专用：取最近多少帧姿态记录，默认 200（缓冲上限 600）"
+
+  - name: "params"
+    type: array
+    required: false
+    description: "stream_start 专用：通道名数组，如 [\"head.rotation.y\",\"morph:happy\"]。也可直接传 stream_data"
+  - name: "values"
+    type: array
+    required: false
+    description: "stream_start / stream_append 专用：帧数据，二维数组 [[v1,v2],...]，每行长度必须等于 params 长度"
+  - name: "stream_data"
+    type: object
+    required: false
+    description: "stream_start 专用：完整流定义 {interval, params, values, repeat, fade_ms}，优先于 params/values"
+  - name: "interval"
+    type: integer
+    required: false
+    description: "stream_start 专用：每帧毫秒，默认 40（最小 8）"
+  - name: "repeat"
+    type: boolean
+    required: false
+    description: "stream_start 专用：true=循环播放直到 stream_stop。默认 false"
+  - name: "fade_ms"
+    type: integer
+    required: false
+    description: "stream_start 专用：首尾淡入淡出毫秒，默认 150"
+
+  - name: "region"
+    type: string
+    required: false
+    description: "touch 专用：热区 id（head/face/chest/hand_l/hand_r，以 region_list 返回为准）"
+
+  - name: "x"
+    type: number
+    required: false
+    description: "hit_probe 专用：窗口内归一化横坐标 0~1（0=左）"
+  - name: "y"
+    type: number
+    required: false
+    description: "hit_probe 专用：窗口内归一化纵坐标 0~1（0=上）"
+
+  - name: "on"
+    type: boolean
+    required: false
+    description: "walk_enable / life_enable 专用：true 开，false 关"
+  - name: "dir"
+    type: integer
+    required: false
+    description: "walk 专用：-1 向左，1 向右，默认 1"
+  - name: "pixels"
+    type: number
+    required: false
+    description: "walk 专用：这一趟走多少像素，默认 400"
+  - name: "speed"
+    type: number
+    required: false
+    description: "walk 专用：速度 px/s，默认 200"
+
+  - name: "yaw"
+    type: number
+    required: false
+    description: "view_set 专用：水平轨道角，度"
+  - name: "pitch"
+    type: number
+    required: false
+    description: "view_set 专用：俯仰角，度（-89~89）"
+  - name: "zoom"
+    type: number
+    required: false
+    description: "view_set 专用：缩放 0.35~2.5"
+
+  - name: "settings"
+    type: object
+    required: false
+    description: "setting_set 专用：要改的字段 {scale, idleInterval, transitionMs, fpsLimit, alwaysOnTop, followMouse, walk}"
+
+  - name: "model"
+    type: string
+    required: false
+    description: "model 专用：.vrm 绝对路径。会写进 settings.json 并自动重启桌宠"
+
+  - name: "cmd"
+    type: string
+    required: false
+    description: "raw 专用：原始协议命令名，如 sys.info / bone.list / hit.probe"
+  - name: "args"
+    type: object
+    required: false
+    description: "raw 专用：原始命令的附加字段，如 {\"name\":\"head\"}"
+
+  - name: "timeout"
+    type: number
+    required: false
+    description: "单次协议调用的超时秒数，默认 25"

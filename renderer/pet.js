@@ -1,0 +1,2359 @@
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { VRMLoaderPlugin } from '@pixiv/three-vrm';
+import { VRMAnimationLoaderPlugin, createVRMAnimationClip } from '@pixiv/three-vrm-animation';
+
+/* ============================ 舞台 ============================ */
+const canvas = document.getElementById('view');
+const panel = document.getElementById('panel');
+const ctxmenu = document.getElementById('ctxmenu');
+const modellib = document.getElementById('modellib');
+const animlib = document.getElementById('animlib');
+const panelOpen = () => panel.classList.contains('show')
+  || ctxmenu.classList.contains('show')
+  || modellib.classList.contains('show')
+  || animlib.classList.contains('show');
+const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, premultipliedAlpha: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setClearAlpha(0);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(28, window.innerWidth / window.innerHeight, 0.1, 100);
+
+const hemi = new THREE.HemisphereLight(0xffffff, 0x8a8a96, 1.6);
+hemi.position.set(0, 2, 0);
+scene.add(hemi);
+const keyLight = new THREE.DirectionalLight(0xffffff, 1.4);
+keyLight.position.set(1.2, 2.4, 2.2);
+scene.add(keyLight);
+const rimLight = new THREE.DirectionalLight(0xbfd4ff, 0.7);
+rimLight.position.set(-1.6, 1.4, -1.8);
+scene.add(rimLight);
+
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize);
+
+/* ============================ 骨骼 ============================ */
+const BONES = new Map();  // name -> {name,node,restQ,restP,restS}
+const ALIAS = new Map();  // alias -> real bone name
+
+const HUMAN_BONES = ['hips', 'spine', 'chest', 'upperChest', 'neck', 'head',
+  'leftShoulder', 'leftUpperArm', 'leftLowerArm', 'leftHand',
+  'rightShoulder', 'rightUpperArm', 'rightLowerArm', 'rightHand',
+  'leftUpperLeg', 'leftLowerLeg', 'leftFoot',
+  'rightUpperLeg', 'rightLowerLeg', 'rightFoot'];
+
+function resolveBone(name) {
+  if (!name) return null;
+  if (BONES.has(name)) return BONES.get(name);
+  const a = ALIAS.get(name);
+  if (a && BONES.has(a)) return BONES.get(a);
+  const norm = String(name).toLowerCase().replace(/[_\s-]/g, '');
+  for (const [k, v] of BONES) if (k.toLowerCase().replace(/[_\s-]/g, '') === norm) return v;
+  return null;
+}
+
+/* ============================ 设置 ============================ */
+const DEFAULT_SETTINGS = {
+  scale: 1,
+  idleInterval: 12,
+  transitionMs: 1200,
+  fpsLimit: 60,
+  alwaysOnTop: true,
+  followMouse: true,
+  walk: true,
+  model: ''
+};
+let settings = { ...DEFAULT_SETTINGS };
+
+/* ============================ 运行时状态 ============================ */
+let vrm = null;
+let mixer = null;
+const state = {
+  ready: false,
+  modelName: '',
+  metaVersion: '',
+  bones: 0,
+  stream: null,
+  overrides: new Map(),
+  streamMorphs: new Map()
+};
+
+const clock = new THREE.Clock();
+
+/* ---------------- 通用工具 ---------------- */
+const _e = new THREE.Euler();
+const _q = new THREE.Quaternion();
+const _v = new THREE.Vector3();
+const _q2 = new THREE.Quaternion();
+
+function quatFromDeg(x, y, z) {
+  _e.set(THREE.MathUtils.degToRad(x), THREE.MathUtils.degToRad(y), THREE.MathUtils.degToRad(z), 'XYZ');
+  return _q.setFromEuler(_e);
+}
+const clamp = THREE.MathUtils.clamp;
+const lerp = THREE.MathUtils.lerp;
+const smooth = (t) => t * t * (3 - 2 * t);
+
+/* ============================ 生命层（normalized 骨骼） ============================
+ * 关键点：所有姿态写 VRM 的 normalized 骨骼 —— 它的局部轴向是 VRM 规范定义的，
+ * 换模型也不会炸；raw 骨骼的轴向各模型不同，只用来接收外部流式覆盖。
+ * 写入时机在 vrm.update() 之前，这样 springbone（头发/裙子）会跟着动。
+ */
+const NORM = new Map();       // humanoid key -> node
+const NORM_REST = new Map();  // key -> 四元数
+const NORM_POS = new Map();   // key -> 位置（只存 hips）
+const ARM_BASE = new Map();   // 'left' | 'right' -> 手臂自然下垂的四元数
+
+/* 动作库：按键给「相对 normalized 静息姿态的角度」，单位度 */
+const ACTIONS = {
+  idle: { dur: 2.0, pose: () => ({}) },
+
+  lookAround: {
+    dur: 5.0,
+    pose(t) {
+      const a = Math.sin(t * Math.PI * 2);
+      return { head: [a * 2, a * 17, a * 2], neck: [0, a * 7, 0], chest: [0, a * 3, 0] };
+    }
+  },
+
+  tiltHead: {
+    dur: 3.4,
+    pose(t) {
+      const a = Math.sin(t * Math.PI);
+      return { head: [-a * 4, a * 6, a * 13], neck: [0, 0, a * 4] };
+    }
+  },
+
+  nod: {
+    dur: 1.6,
+    pose(t) {
+      const a = Math.sin(t * Math.PI * 2);
+      return { head: [a * 10, 0, 0], neck: [a * 4, 0, 0] };
+    }
+  },
+
+  shakeHead: {
+    dur: 1.8,
+    pose(t) {
+      const a = Math.sin(t * Math.PI * 4);
+      return { head: [0, a * 13, 0], neck: [0, a * 5, 0] };
+    }
+  },
+
+  sway: {
+    dur: 5.0,
+    pose(t) {
+      const a = Math.sin(t * Math.PI * 2);
+      // 只动上半身，髋与腿保持不动，双脚才不会滑
+      return { spine: [0, 0, a * 2.4], chest: [0, 0, -a * 1.8], upperChest: [0, 0, a * 1.2], head: [0, 0, a * 2.0] };
+    }
+  },
+
+  breatheDeep: {
+    dur: 4.0,
+    pose(t) {
+      const a = Math.sin(t * Math.PI);
+      return { chest: [-a * 3.5, 0, 0], head: [a * 2, 0, 0], neck: [-a * 1.5, 0, 0] };
+    }
+  },
+
+  /* 伸个懒腰：微仰头 + 挺胸 + 手肘内收 */
+  stretch: {
+    dur: 3.4,
+    pose(t) {
+      const a = Math.sin(t * Math.PI);
+      return {
+        head: [-a * 7, 0, 0],
+        neck: [-a * 3, 0, 0],
+        chest: [-a * 4, 0, 0],
+        spine: [-a * 2, 0, 0],
+        leftLowerArm: [-a * 12, 0, 0],
+        rightLowerArm: [-a * 12, 0, 0]
+      };
+    },
+    armSwing: { left: 4, right: 4 }
+  },
+
+  /* 被摸头：点头 + 眯眼笑 */
+  pat: {
+    dur: 1.3,
+    morphs: { happy: 0.85, blink: 0.35 },
+    pose(t) {
+      const a = Math.sin(t * Math.PI);
+      return { head: [a * 9, 0, a * 4], neck: [a * 3, 0, 0], chest: [-a * 2, 0, 0] };
+    }
+  },
+
+  /* 打招呼：轻微前倾 + 笑 */
+  greet: {
+    dur: 2.2,
+    morphs: { happy: 0.7 },
+    pose(t) {
+      const a = Math.sin(t * Math.PI);
+      return { head: [-a * 6, 0, a * 5], chest: [a * 3, 0, 0], leftLowerArm: [-a * 8, 0, 0] };
+    }
+  },
+
+  /* 抖一下肩膀 / 小跳，节奏短的"活着"动作 */
+  bounce: {
+    dur: 1.8,
+    morphs: { happy: 0.35 },
+    pose(t) {
+      const a = Math.abs(Math.sin(t * Math.PI * 2));
+      // 小跳改成上半身起伏，腿不动 → 脚不离地
+      return {
+        spine: [a * 2, 0, 0],
+        chest: [a * 1.5, 0, 0],
+        head: [-a * 2, 0, 0],
+        leftShoulder: [0, 0, a * 5],
+        rightShoulder: [0, 0, -a * 5]
+      };
+    }
+  },
+
+  /* 背手歪头：安静的"在看你" */
+  handsBack: {
+    dur: 4.6,
+    pose(t) {
+      const a = Math.sin(t * Math.PI);
+      return {
+        head: [a * 2, a * 5, a * 8],
+        neck: [0, 0, a * 3],
+        chest: [-a * 1.5, 0, 0],
+        leftLowerArm: [-a * 14, 0, 0],
+        rightLowerArm: [-a * 14, 0, 0]
+      };
+    },
+    armSwing: { left: -6, right: -6 }
+  },
+
+  /* 抬头想事情 */
+  lookUp: {
+    dur: 4.0,
+    pose(t) {
+      const a = Math.sin(t * Math.PI);
+      return { head: [-a * 12, a * 8, 0], neck: [-a * 5, a * 3, 0], chest: [-a * 2, 0, 0] };
+    }
+  },
+
+  /* 耸肩：肩膀抬起 + 头缩一下 */
+  shrug: {
+    dur: 1.8,
+    pose(t) {
+      const a = Math.sin(t * Math.PI);
+      return {
+        leftShoulder: [0, 0, a * 10],
+        rightShoulder: [0, 0, -a * 10],
+        head: [a * 4, 0, 0],
+        neck: [a * 3, 0, 0],
+        leftLowerArm: [-a * 10, 0, 0],
+        rightLowerArm: [-a * 10, 0, 0]
+      };
+    }
+  },
+
+  /* 走路的腿部循环（由 composeWalk 驱动，这里保留占位便于 action.list） */
+  walk: { dur: 1.0, pose: () => ({}) }
+};
+
+/* 10 组待机：对应 Mate-Engine 的 totalIdleAnimations = 10 */
+const IDLE_POOL = [
+  'lookAround', 'tiltHead', 'sway', 'breatheDeep', 'nod',
+  'shakeHead', 'stretch', 'bounce', 'handsBack', 'lookUp', 'shrug'
+];
+
+/* ============================ 拖拽惯性 / 漫步 / 触摸 ============================ */
+/* 对应 Mate-Engine：AvatarSwayController（2.6Hz、阻尼0.35、最大25°→这里收敛到15°）
+ * 与 AvatarLocomotionController（200px/s、250-550px 一段、10s 决策）。 */
+const sway = {
+  x: 0, xv: 0, z: 0, zv: 0,     // 当前倾角与角速度
+  vel: { x: 0, y: 0 }           // 光标速度（像素/帧）
+};
+const SWAY_MAX_Z = 15, SWAY_MAX_X = 8;
+
+function springStep(cur, vel, target, freq, damping, dt) {
+  const w = Math.max(0.01, freq) * 2 * Math.PI;
+  const acc = w * w * (target - cur) - 2 * damping * w * vel;
+  const v = vel + acc * dt;
+  return [cur + v * dt, v];
+}
+
+function updateSway(dt) {
+  const targetZ = clamp(sway.vel.x * 0.25, -SWAY_MAX_Z, SWAY_MAX_Z);
+  const targetX = clamp(sway.vel.y * 0.15, -SWAY_MAX_X, SWAY_MAX_X);
+  const draggingNow = dragging;
+  if (!draggingNow) { sway.vel.x *= Math.exp(-8 * dt); sway.vel.y *= Math.exp(-8 * dt); }
+  [sway.z, sway.zv] = springStep(sway.z, sway.zv, draggingNow ? targetZ : 0, 2.6, 0.35, dt);
+  [sway.x, sway.xv] = springStep(sway.x, sway.xv, draggingNow ? targetX : 0, 2.6, 0.35, dt);
+  if (Math.abs(sway.vel.x) < 0.5) sway.vel.x = 0;
+  if (Math.abs(sway.vel.y) < 0.5) sway.vel.y = 0;
+}
+
+/* 桌面漫步：由主进程真正挪窗口，这里只管姿态与决策 */
+/* 朝向：走动时侧身（±90°），中键拖动可自由转视角 */
+const facing = { cur: 0, target: 0, from: 0, t: 1, dur: 0.42 };
+
+let baseYaw = 0;
+let yawSign = 1;
+let orbiting = false;
+
+function updateFacing(dt) {
+  if (facing.t < 1) {
+    facing.t = Math.min(1, facing.t + dt / Math.max(0.05, facing.dur));
+    const x = facing.t;
+    // easeInOutCubic：起止都是零角速度，不会有「猛一扭头」
+    const e = x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+    facing.cur = facing.from + (facing.target - facing.from) * e;
+  }
+  if (!vrm) return;
+  vrm.scene.rotation.y = baseYaw + yawSign * facing.cur;
+}
+
+/* 定长缓动转身：返回的 Promise 在转到目标角度后 resolve（用于「先转身再迈步」） */
+function turnTo(target, dur = 0.42) {
+  if (Math.abs(facing.target - target) < 1e-4 && facing.t >= 1) return Promise.resolve();
+  facing.from = facing.cur;
+  facing.target = target;
+  facing.t = 0;
+  facing.dur = dur;
+  return new Promise((res) => {
+    const iv = setInterval(() => {
+      if (facing.t >= 1) { clearInterval(iv); res(); }
+    }, 16);
+    setTimeout(() => { clearInterval(iv); res(); }, dur * 1000 + 400);
+  });
+}
+
+/* 世界坐标系走动：
+ * dist（米）是唯一真相 —— 窗口位置和步态相位都由它推导，所以不可能各走各的。
+ */
+const LEG_SWING_DEG = 18;   // 大腿摆动幅度（度）：越小步幅越收敛
+const WALK_DUTY = 0.6;      // 支撑相占一个步态循环的比例
+const walk = {
+  on: false, dir: 1, enabled: true,
+  dist: 0, meters: 0, speed: 0.78,        // 米/秒
+  stride: 0.8,                            // 一个完整左右步循环前进的米数（载入时按腿长算）
+  offset: 0, startOffset: 0, maxOffset: 0.6,   // 窗内位移（米）：0 = 窗口正中
+  phase: 0, phase0: 0, fade: 1, token: 0, nextAt: 8 + Math.random() * 6
+};
+
+/* 每米对应多少 CSS 像素：把模型深度处相距 1m 的两点投影到屏幕 */
+function pxPerMeter() {
+  camera.updateMatrixWorld();
+  const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
+  const a = camTarget.clone().project(camera);
+  const b = camTarget.clone().add(right).project(camera);
+  const px = Math.abs(b.x - a.x) * 0.5 * window.innerWidth;
+  return px > 1 ? px : 200;
+}
+
+function beginStopping() {
+  walk.token++;
+  if (!walk.on) return;
+  walk.on = false;
+  walk.nextAt = 10 + Math.random() * 8;
+  turnTo(0, 0.6);          // 停下时慢慢转回正面，腿同时收势
+}
+
+function stopWalk() {
+  if (!walk.on) return;
+  beginStopping();
+  try { window.pet.walkStop(); } catch (_) {}
+}
+
+/* 窗内可走的最大半幅（米）：窗口左右各留 150px 给裙摆/头发，模型不会贴边被切 */
+function walkMaxOffset() {
+  const halfPx = window.innerWidth * 0.5 - 150;
+  return Math.max(0.12, halfPx / pxPerMeter());
+}
+
+async function startWalk(dir, meters) {
+  if (!state.ready) return null;
+  resetOrbit();          // 走动时视角先归位，看的是标准侧身
+  const token = ++walk.token;
+  let r = null;
+  try { r = await window.pet.walkBegin(dir, meters); } catch (_) {}
+  if (!r || !r.ok) return null;
+
+  walk.maxOffset = walkMaxOffset();
+  walk.startOffset = walk.offset;
+
+  // 朝空间大的一侧走：快到边就往回，不在窗口边上空推
+  let d = dir < 0 ? -1 : 1;
+  const roomPos = walk.maxOffset - walk.startOffset;
+  const roomNeg = walk.maxOffset + walk.startOffset;
+  const room = d > 0 ? roomPos : roomNeg;
+  if (room < 0.12) d = -d;
+  walk.dir = d;
+
+  const roomNow = d > 0 ? walk.maxOffset - walk.startOffset : walk.maxOffset + walk.startOffset;
+  walk.dist = 0;
+  walk.meters = Math.min(Number(meters) || 0.6, Math.max(0.15, roomNow));
+  walk.phase0 = Math.PI * WALK_DUTY;   // 从支撑相中点起步：腿角为 0，渐入时不会先反向一下
+  walk.phase = walk.phase0;
+  walk.fade = 0;   // 起步从「站着」平滑长到满幅度，避免腿一帧跳到摆幅端
+  // 先原地转身，转到位才迈第一步：避免「边扭边滑」
+  await turnTo(walk.dir > 0 ? Math.PI / 2 : -Math.PI / 2, 0.6);
+  if (walk.token !== token) return null;   // 转身期间被打断（拖拽/停止）就作废
+  walk.on = true;
+  return { ok: true, dir: walk.dir, meters: walk.meters };
+}
+
+/* 窗内位移：模型自己在窗口里平移，不再动整个窗口
+ * —— 位移与姿态同一个渲染时钟，重影和抖动都不存在 */
+function applyWalkOffset() {
+  if (vrm) vrm.scene.position.x = walk.offset;
+}
+
+function updateWalk(dt) {
+  // 步态幅度：走动时 0→1 淡入，停下时 1→0 淡出（避免腿瞬间跳到摆幅端/弹回站姿）
+  walk.fade = walk.on ? Math.min(1, walk.fade + dt / 0.25) : Math.max(0, walk.fade - dt / 0.28);
+
+  if (walk.on) {
+    // 最后 0.3m 线性减速，别撞墙式急停
+    const remain = walk.meters - walk.dist;
+    const sp = walk.speed * (remain < 0.3 ? Math.max(0.18, remain / 0.3) : 1);
+    walk.dist += sp * dt;
+
+    walk.offset = walk.startOffset + walk.dir * walk.dist;
+    const lim = walk.maxOffset || 0.6;
+    if (walk.offset > lim) { walk.offset = lim; walk.dist = walk.meters; }
+    if (walk.offset < -lim) { walk.offset = -lim; walk.dist = walk.meters; }
+    applyWalkOffset();
+
+    // 步态相位由走过的米数推导，落地瞬间必然对齐
+    walk.phase = (Math.PI * 2) * walk.dist / Math.max(0.2, walk.stride) + walk.phase0;
+
+    if (walk.dist >= walk.meters) stopWalk();
+    return;
+  }
+
+  if (settings.walk === false || walk.enabled === false) return;
+  if (!state.ready || dragging || panelOpen()) return;
+  walk.nextAt -= dt;
+  if (walk.nextAt <= 0) {
+    walk.nextAt = 10 + Math.random() * 8;
+    // 朝窗内空间更大的一侧走
+    const dir = walk.offset > walkMaxOffset() * 0.5 ? -1 : (walk.offset < -walkMaxOffset() * 0.5 ? 1 : (Math.random() < 0.5 ? -1 : 1));
+    startWalk(dir, 0.3 + Math.random() * 0.45);   // 0.3–0.75m 一段
+  }
+}
+
+window.pet.onWalkEnd && window.pet.onWalkEnd(() => { beginStopping(); });
+
+/* 触摸热区：对应 PetVoiceReactionHandler 的骨骼热区（半径按骨骼缩放） */
+const REGIONS = [
+  { id: 'head', key: 'head', off: [0, 0.06, 0], r: 0.14, act: 'pat', morph: ['happy', 0.85], cd: 1.4, lines: ['唔…被摸头了', '再摸一下～'], pat: true },
+  { id: 'face', key: 'head', off: [0, -0.02, 0.09], r: 0.08, act: 'tiltHead', morph: ['happy', 0.6], cd: 1.6, lines: ['脸上有什么吗？'] },
+  { id: 'chest', key: 'chest', off: [0, 0.06, 0.08], r: 0.12, act: 'shakeHead', morph: ['sad', 0.45], cd: 2.2, lines: ['呀！别乱碰'] },
+  { id: 'leftHand', key: 'leftHand', off: [0, 0, 0], r: 0.08, act: 'nod', morph: ['happy', 0.5], cd: 1.8, lines: ['握手～'] },
+  { id: 'rightHand', key: 'rightHand', off: [0, 0, 0], r: 0.08, act: 'nod', morph: ['happy', 0.5], cd: 1.8, lines: ['握手～'] }
+];
+
+const touch = {
+  inside: null,                       // 当前停留的热区 id
+  cooldown: new Map(),                // id -> 到期时间
+  morph: null,                        // {name, weight, until}
+  patAccum: 0, patLastAngle: null, patLast: new THREE.Vector2(), patMoves: 0, patRev: 0, patLastDir: null
+};
+
+function regionCenter(r) {
+  const n = NORM.get(r.key) || resolveBone(r.key)?.node;
+  if (!n) return null;
+  const p = n.getWorldPosition(new THREE.Vector3());
+  if (r.off) p.add(new THREE.Vector3(r.off[0], r.off[1], r.off[2]));
+  return p;
+}
+
+function resetPat() {
+  touch.patAccum = 0; touch.patLastAngle = null;
+  touch.patLast.set(0, 0); touch.patMoves = 0; touch.patRev = 0; touch.patLastDir = null;
+}
+
+function consumePat(center) {
+  const now = performance.now();
+  if (!touch.patLastAngle) {
+    touch.patLastAngle = Math.atan2(pointerWorld.y - center.y, pointerWorld.x - center.x) * 180 / Math.PI;
+    touch.patLast.set(pointerWorld.x, pointerWorld.y);
+    return false;
+  }
+  const dx = pointerWorld.x - touch.patLast.x;
+  const dy = pointerWorld.y - touch.patLast.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist > 0.002) {
+    const ang = Math.atan2(pointerWorld.y - center.y, pointerWorld.x - center.x) * 180 / Math.PI;
+    let d = ang - touch.patLastAngle;
+    while (d > 180) d -= 360;
+    while (d < -180) d += 360;
+    touch.patAccum += Math.abs(d);
+    touch.patLastAngle = ang;
+    touch.patLast.set(pointerWorld.x, pointerWorld.y);
+    touch.patMoves += dist;
+    const dir = Math.sign(dx);
+    if (dir !== 0 && touch.patLastDir !== null && dir !== touch.patLastDir) touch.patRev++;
+    if (dir !== 0) touch.patLastDir = dir;
+  }
+  const circleOK = touch.patAccum >= 540;
+  const wiggleOK = touch.patMoves >= 0.45 && touch.patRev >= 3;
+  if (circleOK || wiggleOK) { resetPat(); return true; }
+  return false;
+}
+
+function triggerRegion(r) {
+  const now = performance.now();
+  // 防连打：鼠标快速划过相邻热区（头→脸→胸）时只认第一个，避免动作被连续打断
+  if (now - (touch.lastTriggerAt || 0) < 260) return false;
+  const until = touch.cooldown.get(r.id) || 0;
+  if (now < until) return false;
+  touch.lastTriggerAt = now;
+  touch.cooldown.set(r.id, now + Math.max(600, r.cd * 1000));
+  if (r.act && ACTIONS[r.act]) startAction(r.act);
+  if (r.morph) touch.morph = { name: r.morph[0], weight: r.morph[1], at: now, until: now + 1800 };
+  if (r.lines && r.lines.length) say(r.lines[Math.floor(Math.random() * r.lines.length)], 2200);
+  return true;
+}
+
+/* 热区的屏幕投影：中心 2D 像素 + 半径换算成像素。
+ * 直接比屏幕距离，避免「射线与某深度平面求交」带来的深度误差（热区只有 8–14cm，很敏感）。 */
+function regionScreen(c, r) {
+  const q = c.clone().project(camera);
+  const x = (q.x * 0.5 + 0.5) * window.innerWidth;
+  const y = (-q.y * 0.5 + 0.5) * window.innerHeight;
+  const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0).multiplyScalar(r);
+  const q2 = c.clone().add(right).project(camera);
+  const x2 = (q2.x * 0.5 + 0.5) * window.innerWidth;
+  return { x, y, rad: Math.max(12, Math.abs(x2 - x)) };
+}
+
+function updateRegions() {
+  if (!state.ready || !vrm) return;
+  if (panelOpen() || dragging || !hoverPoint.inside) { touch.inside = null; resetPat(); return; }
+
+  let nearest = null, nearestD = Infinity, nearestC = null;
+  for (const r of REGIONS) {
+    const c = regionCenter(r);
+    if (!c) continue;
+    const s = regionScreen(c, r.r);
+    const d = Math.hypot(hoverPoint.x - s.x, hoverPoint.y - s.y);
+    if (d < s.rad && d < nearestD) { nearest = r; nearestD = d; nearestC = c; }
+  }
+
+  if (nearest && nearest.id !== touch.inside) {
+    touch.inside = nearest.id;
+    resetPat();
+    triggerRegion(nearest);
+  } else if (!nearest) {
+    touch.inside = null;
+    resetPat();
+  } else if (nearest.pat && nearestC) {
+    // 停在头上时，转圈 540° 或来回蹭 3 次再触发一次摸头
+    if (consumePat(nearestC)) {
+      if (ACTIONS.pat) startAction('pat');
+      say('好舒服…', 2000);
+    }
+  }
+}
+
+/* ============================ 待机大脑 ============================ */
+const brain = { current: null, fading: [], nextAt: 0 };   // fading: 正在淡出的动作层（可多层并存）
+
+function pickIdleAction() {
+  const pool = IDLE_POOL.filter((n) => n !== brain.current?.name);
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
+function startAction(name) {
+  const def = ACTIONS[name];
+  if (!def) return false;
+  // 同名不打断自己；不同名则把旧动作推进「淡出队列」，避免姿态硬切。
+  // 用队列而不是单个 prev：连续快切时更早的淡出层不能被直接丢弃，否则又会瞬跳。
+  // 同名但已经播起来了（超过 0.12s）也要走淡出队列：否则 t 归零会让姿态直接跳回起点。
+  if (brain.current && (brain.current.name !== name || brain.current.t > 0.12)) {
+    brain.fading.push({
+      name: brain.current.name,
+      t: brain.current.t,          // 从它当前播放到的时刻继续，不能归零，否则姿态会瞬跳
+      dur: brain.current.dur,
+      w0: brain.current.weight != null ? brain.current.weight : 1
+    });
+    if (brain.fading.length > 4) brain.fading.shift();   // 极端连打下只留最近几层
+  }
+  brain.current = { name, t: 0, dur: def.dur, weight: 0 };
+  return true;
+}
+
+/* ============================ 呼吸 / 眨眼 ============================ */
+const base = { t: 0, blinkTimer: 2 + Math.random() * 3, blinkPhase: -1 };
+
+/* 合成一帧的生命层姿态：返回 {pose: Map<key,[x,y,z]>, armSwing, morphs, hipBob} */
+/* 平滑后的视线与重心（避免光标轮询带来的一跳一跳） */
+const lookSm = { yaw: 0, pitch: 0, spine: 0 };
+let spineShift = 0;
+
+/* 调试：按帧记录动作层角度，定位姿态瞬跳（桥命令 trace.start / trace.get） */
+let traceBuf = null;
+function recordTrace(life) {
+  if (!traceBuf || !life) return;
+  const g = (k) => { const v = life.pose.get(k) || [0, 0, 0]; return [+v[0].toFixed(2), +v[1].toFixed(2), +v[2].toFixed(2)]; };
+  traceBuf.push({
+    t: Math.round(performance.now()),
+    head: g('head'), neck: g('neck'), spine: g('spine'),
+    w: brain.current ? +(brain.current.weight || 0).toFixed(2) : null,
+    cur: brain.current ? brain.current.name : null,
+    layers: brain.fading.map((a) => a.name + ':' + (+(a.weight || 0).toFixed(2)) + '@' + a.t.toFixed(2)),
+    pw: brain.fading.length ? +(brain.fading[0].weight || 0).toFixed(2) : null,
+    pn: brain.fading.length
+  });
+  if (traceBuf.length > 600) traceBuf.shift();
+}
+
+function composeLife(dt) {
+  spineShift = 0;
+  base.t += dt;
+  brain.nextAt -= dt;
+
+  const pose = new Map();
+  const add = (k, x = 0, y = 0, z = 0, w = 1) => {
+    const c = pose.get(k) || [0, 0, 0];
+    pose.set(k, [c[0] + x * w, c[1] + y * w, c[2] + z * w]);
+  };
+  const morphs = new Map();
+
+  /* 1) 呼吸（最底层，永远在） */
+  const br = Math.sin(base.t * 1.7);
+  add('spine', br * 2.4);
+  add('chest', br * 1.6);
+  add('neck', -br * 0.9);
+  add('head', -br * 0.6);
+  add('leftShoulder', 0, 0, br * 1.4);
+  add('rightShoulder', 0, 0, -br * 1.4);
+
+  /* 2) 重心左右缓移 + 头轻微摆动（让人一直在"动"）
+   * 只动脊柱以上：髋与腿完全不动，脚才钉得住 */
+  const sw = Math.sin(base.t * 0.42);
+  add('spine', 0, 0, sw * 2.4);
+  add('chest', 0, 0, sw * 1.8);
+  add('upperChest', 0, 0, sw * 1.2);
+  add('head', sw * 1.0, sw * 1.8, sw * 1.2);
+  spineShift = sw * 0.006;   // 上身整体横移，脚不动，读起来就是站着换重心
+
+  /* 3) 手臂自然摆动（在 normalized 空间，基准是"自然下垂"） */
+  const armPhase = Math.sin(base.t * 0.62);
+  const armSwing = { left: armPhase * 4.2, right: -armPhase * 4.2 };
+  add('leftLowerArm', -Math.abs(armPhase) * 2.5, 0, 0);
+  add('rightLowerArm', -Math.abs(armPhase) * 2.5, 0, 0);
+
+  /* 4) 待机 / 交互动作：新动作进来时，旧动作不硬切，而是按同一时长淡出，
+   *    两段姿态叠加过渡 —— 硬切会先弹回静止姿再进新动作，看起来就是「切换不顺」 */
+  const actFade = clamp(settings.transitionMs * 0.55 / 1000, 0.18, 0.6);
+  const playAction = (a, isOut) => {
+    const def = ACTIONS[a.name];
+    if (!def) return;
+    a.t += dt;
+    let w;
+    if (isOut) {
+      // t 是动作自身的播放时刻（用来采样姿态），fadeT 是「淡出已走了多久」，两者必须分开：
+      // 混用会让已经播了很久的动作一进队列就算成淡出大半，权重瞬间掉到接近 0（表现为瞬跳）
+      a.fadeT = (a.fadeT || 0) + dt;
+      w = clamp((a.w0 != null ? a.w0 : 1) * (1 - a.fadeT / actFade), 0, 1);
+    } else {
+      /* 起势 / 收势用两套时长，再取较小值：
+       * 收势必须比起势慢 —— 动作末段 sin 包络本来就归零，若权重也一起快速归零，
+       * 观感是「动作先僵住、再一跳落回静息」；给一段更长的缓收，才是「缓缓收回」。
+       * 上限压到动作时长的一半，避免短动作的起势与收势窗口重叠、权重在中间掉坑。 */
+      const fadeOut = clamp(Math.min(settings.transitionMs / 1000, def.dur * 0.5), 0.35, 1.2);
+      const restT = def.dur - a.t;
+      const wIn = a.t < actFade ? smooth(a.t / actFade) : 1;
+      const wOut = restT < fadeOut ? smooth(Math.max(0, restT / fadeOut)) : 1;
+      w = clamp(Math.min(wIn, wOut), 0, 1);
+    }
+    a.weight = w;
+    const target = def.pose(clamp(a.t / def.dur, 0, 1)) || {};
+    for (const [bone, r] of Object.entries(target)) add(bone, r[0], r[1], r[2], w);
+    if (def.armSwing) {
+      armSwing.left += def.armSwing.left * w;
+      armSwing.right += def.armSwing.right * w;
+    }
+    if (def.morphs) for (const [k, v] of Object.entries(def.morphs)) morphs.set(k, v * w);
+  };
+
+  for (let i = brain.fading.length - 1; i >= 0; i--) {
+    const a = brain.fading[i];
+    playAction(a, true);
+    if ((a.fadeT || 0) >= actFade + 0.05) brain.fading.splice(i, 1);
+  }
+  if (brain.current) {
+    playAction(brain.current, false);
+    const curDef = ACTIONS[brain.current.name];
+    if (curDef && brain.current.t >= curDef.dur) brain.current = null;
+  }
+  if (!brain.current && brain.nextAt <= 0 && settings.idleInterval > 0) {
+    startAction(pickIdleAction());
+    brain.nextAt = settings.idleInterval * (0.65 + Math.random() * 0.7);
+  }
+
+  /* 5) 视线跟随（头 ±45°/±30°）+ 脊柱跟随鼠标横向位置
+   * 一律走一阶低通：光标轮询是 33ms 一跳，裸用会一抖一抖 */
+  if (settings.followMouse) {
+    const la = lookAtPose();
+    if (la) {
+      const k = 1 - Math.exp(-dt / 0.18);
+      // 限速：光标跳变或切换焦点时不要甩头
+      const maxStep = 200 * dt;
+      lookSm.yaw += clamp((la.yaw - lookSm.yaw) * k, -maxStep, maxStep);
+      lookSm.pitch += clamp((la.pitch - lookSm.pitch) * k, -maxStep, maxStep);
+      // 死区：已经对正时彻底归零，避免在 0 附近来回抖
+      if (Math.abs(lookSm.yaw) < 0.35) lookSm.yaw = 0;
+      if (Math.abs(lookSm.pitch) < 0.35) lookSm.pitch = 0;
+      add('head', lookSm.pitch * 0.6, lookSm.yaw * 0.65, 0);
+      add('neck', lookSm.pitch * 0.3, lookSm.yaw * 0.3, 0);
+      const nx = clamp((la.nx + 1) / 2, 0, 1);
+      lookSm.spine += (lerp(-15, 15, nx) * 0.8 - lookSm.spine) * k * 0.8;
+      add('spine', 0, lookSm.spine, 0);
+      add('chest', 0, lookSm.spine * 0.8, 0);
+      add('upperChest', 0, lookSm.spine * 0.6, 0);
+    }
+  }
+
+  /* 6) 拖拽惯性：上身反向滞后（髋与腿不动，布料/头发靠上身运动带） */
+  if (Math.abs(sway.x) > 0.01 || Math.abs(sway.z) > 0.01) {
+    add('spine', sway.x * 0.55, 0, sway.z * 0.55);
+    add('chest', sway.x * 0.3, 0, sway.z * 0.3);
+    add('upperChest', sway.x * 0.15, 0, sway.z * 0.15);
+    armSwing.left -= sway.z * 0.5;
+    armSwing.right -= sway.z * 0.5;
+    spineShift += -sway.z * 0.0009;
+  }
+
+  /* 7) 桌面漫步：支撑相走线性锯齿，脚才不会「飘」
+   * 正弦摆动时脚在支撑段是弧线、速度不均匀 → 和匀速平移的窗口必然错开；
+   * 改成支撑相腿角线性倒转（脚相对身体匀速后移，正好抵消身体前移），
+   * 摆动相用 smoothstep 抬起前送，落地瞬间再回到支撑相起点。 */
+  if (walk.on || walk.fade > 0.002) {
+    const A = LEG_SWING_DEG;
+    const fade = walk.fade;                       // 起步渐入、停下渐出
+    const frac = (u) => u - Math.floor(u);
+
+    const DUTY = WALK_DUTY;   // 支撑相占比，与 stride 反算共用同一个值
+
+    const legCurve = (u) => {                     // 返回大腿角（度）
+      u = frac(u);
+      if (u < DUTY) return A * (1 - 2 * u / DUTY);              // 支撑相：+A → -A 线性
+      const v = (u - DUTY) / (1 - DUTY);
+      const e = v * v * (3 - 2 * v);                            // 摆动相：smoothstep -A → +A
+      return A * (-1 + 2 * e);
+    };
+    const swingWave = (u) => {                    // 抬腿量 0..1（只用于屈膝）
+      u = frac(u);
+      if (u < DUTY) return 0;
+      return Math.sin(Math.PI * (u - DUTY) / (1 - DUTY));
+    };
+
+    const p = walk.phase / (Math.PI * 2);
+    // 取反：腿的旋转轴正方向与窗口前进方向相反，不取反会「脚往后退、人往前走」
+    const aL = -legCurve(p) * fade;
+    const aR = -legCurve(p + 0.5) * fade;
+    const swL = swingWave(p) * fade;
+    const swR = swingWave(p + 0.5) * fade;
+
+    add('leftUpperLeg', aL, 0, 0);
+    add('rightUpperLeg', aR, 0, 0);
+    add('leftLowerLeg', swL * 26, 0, 0);          // 只有摆动腿屈膝
+    add('rightLowerLeg', swR * 26, 0, 0);
+    // 踝角抵消大腿角，支撑相脚掌基本水平贴地；摆动相再补一点脚尖下压
+    add('leftFoot', -aL * 0.85 + swL * 6, 0, 0);
+    add('rightFoot', -aR * 0.85 + swR * 6, 0, 0);
+    add('spine', Math.abs(aL) * 0.05, 0, 0);
+    add('chest', 0, (aL - aR) * 0.15, 0);         // 上身反向轻扭
+    armSwing.left += -aL * 0.5;
+    armSwing.right += -aR * 0.5;
+  }
+
+  return { pose, armSwing, morphs };
+}
+
+/* ============================ 视线 ============================ */
+const pointerWorld = new THREE.Vector3(0, 1.4, 0);
+const pointerNDC = new THREE.Vector2(0, 0);
+const _camQ = new THREE.Quaternion();
+const _lookRef = new THREE.Vector3();
+let lookRefLocal = null;   // 头骨在「静止姿态」下的 scene 局部位置，作为视线参考点
+let lastPointerAt = 0;
+
+function lookAtPose() {
+  if (!vrm) return null;
+  const head = NORM.get('head') || resolveBone('head')?.node;
+  if (!head) return null;
+  // 参考点必须固定：若用头的实时世界位置，转头会移动参考点，目标角度跟着变，
+  // 形成「看哪→头动→目标变」的正反馈 —— 表现就是正面时头偏、光标不动时头抖。
+  if (!lookRefLocal) {
+    lookRefLocal = vrm.scene.worldToLocal(head.getWorldPosition(new THREE.Vector3()));
+  }
+  // 用屏幕空间夹角：光标相对「头部像素位置」的偏移 ÷ 焦距。
+  // 3D 平面求交会把光标落到模型腰部高度，导致正面也一直低头、且一动就撞满角度上限。
+  const hp = vrm.scene.localToWorld(_lookRef.copy(lookRefLocal)).project(camera);
+  const hx = (hp.x * 0.5 + 0.5) * window.innerWidth;
+  const hy = (-hp.y * 0.5 + 0.5) * window.innerHeight;
+  const focal = (window.innerHeight / 2) / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  const dx = hoverPoint.x - hx;
+  const dy = hoverPoint.y - hy;
+  const yaw = clamp(THREE.MathUtils.radToDeg(Math.atan2(dx, focal)), -45, 45);
+  // 低头量按几何算会到 10° 左右，观感偏"驼"；压到 75% 更自然
+  const pitch = clamp(THREE.MathUtils.radToDeg(Math.atan2(dy, focal)), -30, 30) * 0.75;
+  // 上半身扭转也按「相对头部」的横向偏移，模型走位后才不会一直拧着看
+  const nx = clamp(dx / (window.innerWidth * 0.5), -1, 1);
+  return { yaw, pitch, nx };
+}
+
+/* ============================ 收势（动作播完回静息） ============================
+ * 动画库的 VRMA/BVH 播完后，不能只让 mixer 自己 fadeOut 再 stop：
+ * three.js 解绑动作时会 restoreOriginalState()，把骨骼写回「绑定那一刻」的旧快照，
+ * 看到的正是「末帧停一下，然后弹回静息」。BVH 原来那段 240ms 线性归零也太短。
+ * 做法：停下的瞬间把整套 normalized 姿态拍下来，之后每帧按 smoothstep 把姿态
+ * 过渡到正常算出来的静息层，位置（hips）同样过渡。 */
+const settle = { t: 0, dur: 0, q: null, hips: null };
+
+function captureSettle(dur) {
+  if (!vrm || !NORM.size) return;
+  const q = new Map();
+  for (const [k, n] of NORM) q.set(k, n.quaternion.clone());
+  const hn = NORM.get('hips');
+  settle.q = q;
+  settle.hips = hn ? hn.position.clone() : null;
+  settle.t = 0;
+  settle.dur = Math.max(0.15, dur || 0.45);
+}
+
+function clearSettle() {
+  settle.q = null;
+  settle.hips = null;
+  settle.t = 0;
+  settle.dur = 0;
+}
+
+function applySettle(dt) {
+  if (!settle.q || settle.dur <= 0) return;
+  settle.t += dt;
+  const k = clamp(settle.t / settle.dur, 0, 1);
+  const e = smooth(k);                 // 0 = 停在末帧姿态，1 = 完全回到静息层
+  for (const [key, q0] of settle.q) {
+    const n = NORM.get(key);
+    if (!n) continue;
+    _q2.copy(n.quaternion);
+    n.quaternion.copy(q0).slerp(_q2, e);
+  }
+  const hn = NORM.get('hips');
+  if (hn && settle.hips) hn.position.lerpVectors(settle.hips, hn.position, e);
+  if (k >= 1) clearSettle();
+}
+
+/* ============================ 应用姿态 ============================ */
+function applyLife(life, blink, dt) {
+  const { pose, armSwing, morphs } = life;
+  const touched = new Set();
+
+  for (const [key, e] of pose) {
+    const n = NORM.get(key);
+    const rest = NORM_REST.get(key);
+    if (!n || !rest) continue;
+    n.quaternion.copy(rest).multiply(quatFromDeg(e[0], e[1], e[2]));
+    touched.add(key);
+  }
+
+  // 手臂：基准（自然下垂）+ 绕世界 X 轴前后摆（局部轴可能是手臂自身方向，会变成"拧"，所以换算到世界轴）
+  for (const side of ['left', 'right']) {
+    const key = side + 'UpperArm';
+    const n = NORM.get(key);
+    const baseQ = ARM_BASE.get(side);
+    if (!n || !baseQ) continue;
+    const swing = armSwing[side] || 0;
+    const parent = n.parent || vrm.scene;
+    const pq = parent.getWorldQuaternion(new THREE.Quaternion());
+    const dq = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), THREE.MathUtils.degToRad(swing));
+    const localDelta = pq.clone().invert().multiply(dq).multiply(pq);
+    n.quaternion.copy(localDelta).multiply(baseQ);
+  }
+
+  // 髋部位置永远回到静息：任何上下浮动都会把双脚带离地面
+  const hips = NORM.get('hips');
+  const hipsRest = NORM_POS.get('hips');
+  if (hips && hipsRest) hips.position.copy(hipsRest);
+
+  // 重心横移放在脊柱上：上身动、脚不动（spineShift 由 composeLife 算好）
+  const spine = NORM.get('spine');
+  const spineRest = NORM_POS.get('spine');
+  if (spine && spineRest) spine.position.set(spineRest.x + (spineShift || 0), spineRest.y, spineRest.z);
+
+  // 没被任何来源碰到的 normalized 骨骼回静息，避免上一帧残留
+  for (const [key, n] of NORM) {
+    if (touched.has(key) || key === 'leftUpperArm' || key === 'rightUpperArm') continue;
+    const rest = NORM_REST.get(key);
+    if (rest && !pose.has(key)) n.quaternion.copy(rest);
+  }
+
+  // 收势：把「停下那一瞬」的姿态平滑交回上面算出的静息层
+  if (settle.q) applySettle(dt || 0.016);
+
+  const em = vrm?.expressionManager;
+  if (em) {
+    // 触摸表情做包络：0.18s 淡入 / 0.26s 淡出，别一进热区就「啪」地满表情再突然消失
+    let touchV = 0;
+    if (touch.morph) {
+      const nowMs = performance.now();
+      const left = touch.morph.until - nowMs;
+      if (left <= 0) touch.morph = null;
+      else {
+        const fadeIn = clamp((nowMs - (touch.morph.at || 0)) / 180, 0, 1);
+        const fadeOut = clamp(left / 260, 0, 1);
+        touchV = touch.morph.weight * Math.min(fadeIn, fadeOut);
+      }
+    }
+    for (const name of ['happy', 'sad', 'relaxed', 'aa', 'blink', 'lookUp', 'lookDown', 'lookLeft', 'lookRight']) {
+      let v = 0;
+      if (morphs.has(name)) v = clamp(morphs.get(name), 0, 1);
+      if (name === 'blink') v = Math.max(v, blink);
+      if (touchV > 0 && touch.morph && name === touch.morph.name) v = Math.max(v, touchV);
+      em.setValue(name, v);
+    }
+  }
+}
+
+/* 外部流式覆盖：写在 raw 骨骼上，必须在 vrm.update() 之后调用 */
+function applyStreamOverrides() {
+  for (const [boneName, slot] of state.overrides) {
+    const b = resolveBone(boneName);
+    if (!b) continue;
+    b.node.quaternion.copy(b.restQ).multiply(quatFromDeg(slot.r[0], slot.r[1], slot.r[2]));
+    if (slot.p[0] || slot.p[1] || slot.p[2]) b.node.position.copy(b.restP).add(_v.set(slot.p[0], slot.p[1], slot.p[2]));
+    if (slot.s[0] !== 1 || slot.s[1] !== 1 || slot.s[2] !== 1) b.node.scale.copy(b.restS).multiply(_v.set(slot.s[0], slot.s[1], slot.s[2]));
+  }
+}
+
+/* ============================ 流式动作 ============================ */
+function newStream(payload) {
+  const sd = payload.stream_data || {};
+  return {
+    params: sd.params || payload.params || [],
+    frames: (sd.values || payload.values || []).map((r) => r.slice()),
+    interval: Math.max(8, sd.interval || 33),
+    repeat: !!(sd.repeat ?? false),
+    fade: Math.max(0, sd.fade_ms ?? 150),
+    startedAt: performance.now()
+  };
+}
+
+function buildOverrides(st, values, out, morphOut) {
+  if (!values) return;
+  for (let i = 0; i < st.params.length; i++) {
+    const ch = String(st.params[i]);
+    const v = values[i];
+    if (v == null) continue;
+    if (ch.startsWith('morph:')) { morphOut.set(ch.slice(6), v); continue; }
+    const parts = ch.split('.');
+    if (parts.length < 3) continue;
+    const bone = parts[0], kind = parts[1], axis = 'xyz'.indexOf(parts[2].toLowerCase());
+    if (axis < 0) continue;
+    let slot = out.get(bone);
+    if (!slot) { slot = { r: [0, 0, 0], p: [0, 0, 0], s: [1, 1, 1] }; out.set(bone, slot); }
+    if (kind === 'rotation' || kind === 'world') slot.r[axis] = v;
+    else if (kind === 'translation' || kind === 'position') slot.p[axis] = v;
+    else if (kind === 'scale') slot.s[axis] = v;
+  }
+}
+
+function updateStream(now) {
+  state.overrides.clear();
+  state.streamMorphs.clear();
+  const st = state.stream;
+  if (!st || st.frames.length === 0) return;
+
+  const raw = (now - st.startedAt) / st.interval;
+  const n = st.frames.length;
+  let i0 = Math.floor(raw);
+  let frac = raw - i0;
+  const o0 = new Map(), o1 = new Map(), m0 = new Map(), m1 = new Map();
+
+  if (st.repeat) {
+    i0 = ((i0 % n) + n) % n;
+    buildOverrides(st, st.frames[(i0 + 1) % n], o1, m1);
+  } else {
+    if (i0 >= n - 1) { i0 = n - 1; frac = 0; } else buildOverrides(st, st.frames[i0 + 1], o1, m1);
+  }
+  buildOverrides(st, st.frames[i0], o0, m0);
+
+  const w = clamp((now - st.startedAt) / Math.max(1, st.fade), 0, 1);
+  for (const [name, a] of o0) {
+    const b = o1.get(name) || a;
+    const slot = { r: [0, 0, 0], p: [0, 0, 0], s: [1, 1, 1] };
+    for (let k = 0; k < 3; k++) {
+      slot.r[k] = lerp(a.r[k], b.r[k], frac) * w;
+      slot.p[k] = lerp(a.p[k], b.p[k], frac) * w;
+      slot.s[k] = lerp(a.s[k], b.s[k], frac) * w + (1 - w);
+    }
+    state.overrides.set(name, slot);
+  }
+  for (const [k, v] of m0) state.streamMorphs.set(k, lerp(v, m1.get(k) ?? v, frac) * w);
+}
+
+/* ============================ 载入模型 ============================ */
+async function loadModel() {
+  lookRefLocal = null;
+  const loader = new GLTFLoader();
+  loader.register((parser) => new VRMLoaderPlugin(parser));
+  const gltf = await loader.loadAsync('/model/model.vrm');
+  vrm = gltf.userData.vrm;
+  if (!vrm) throw new Error('不是有效的 VRM 文件');
+
+  const metaVersion = vrm.meta?.metaVersion || '0';
+  if (metaVersion !== '1') vrm.scene.rotation.y = Math.PI;
+  baseYaw = vrm.scene.rotation.y;
+  yawSign = Math.abs(Math.atan2(Math.sin(baseYaw), Math.cos(baseYaw))) > 1 ? -1 : 1;
+  facing.cur = facing.target = 0;
+
+  BONES.clear();
+  ALIAS.clear();
+  vrm.scene.traverse((o) => {
+    if (o.isBone) BONES.set(o.name, { name: o.name, node: o, restQ: o.quaternion.clone(), restP: o.position.clone(), restS: o.scale.clone() });
+  });
+  if (vrm.humanoid) {
+    for (const k of HUMAN_BONES) {
+      const node = vrm.humanoid.getRawBoneNode?.(k) || vrm.humanoid.getNormalizedBoneNode?.(k);
+      if (node) ALIAS.set(k, node.name);
+    }
+  }
+
+  scene.add(vrm.scene);
+  mixer = new THREE.AnimationMixer(vrm.scene);
+
+  // 脚落到 y=0，再重新量一次包围盒（取景要用偏移后的坐标）
+  const box0 = new THREE.Box3().setFromObject(vrm.scene);
+  vrm.scene.position.y -= box0.min.y;
+  const box = new THREE.Box3().setFromObject(vrm.scene);
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+
+  camTarget.set(center.x, size.y * 0.56, center.z);
+  camDist = (size.y * 0.62) / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  applyZoom(settings.scale);
+
+  // normalized 骨骼表：生命周期由 vrm.update 内部驱动，我们只写姿态
+  NORM.clear();
+  NORM_REST.clear();
+  ARM_BASE.clear();
+  clearSettle();                // 换模型后旧的收势快照指向已废弃骨骼，必须清掉
+  if (vrm.humanoid) {
+    for (const k of HUMAN_BONES) {
+      const node = vrm.humanoid.getNormalizedBoneNode?.(k);
+      if (!node) continue;
+      NORM.set(k, node);
+      NORM_REST.set(k, node.quaternion.clone());
+      if (k === 'hips' || k === 'spine') NORM_POS.set(k, node.position.clone());
+    }
+    ARM_BASE.set('left', computeArmBase('leftUpperArm', 'leftLowerArm', -1));
+    ARM_BASE.set('right', computeArmBase('rightUpperArm', 'rightLowerArm', 1));
+    for (const side of ['left', 'right']) {
+      const n = NORM.get(side + 'UpperArm');
+      const q = ARM_BASE.get(side);
+      if (n && q) n.quaternion.copy(q);
+    }
+  }
+
+  state.ready = true;
+  state.modelName = (vrm.meta?.title || vrm.meta?.name || 'vrm');
+  state.metaVersion = metaVersion;
+  state.bones = BONES.size;
+  state.arms = ARM_BASE.get('left') ? 'ok' : 'none';
+
+  // 步长由一个腿摆循环实际能跨出的距离决定：stride = 4 × 腿长 × sin(摆幅)
+  try {
+    scene.updateMatrixWorld(true);
+    const hip = NORM.get('hips');
+    const foot = NORM.get('leftFoot');
+    if (hip && foot) {
+      const legLen = hip.getWorldPosition(new THREE.Vector3()).distanceTo(foot.getWorldPosition(new THREE.Vector3()));
+      // 支撑相里脚相对身体后移 2·L·sinA，这段时间身体必须正好前进同样距离才不会打滑
+      walk.stride = clamp(2 * legLen * Math.sin(THREE.MathUtils.degToRad(LEG_SWING_DEG)) / WALK_DUTY, 0.4, 1.6);
+    }
+  } catch (_) {}
+
+  vrm.humanoid?.update?.();
+  brain.nextAt = settings.idleInterval;
+  return { model: state.modelName, bones: BONES.size, meta: metaVersion, arms: state.arms };
+}
+
+/* 相机取景：以模型中心为轨道中心的球面相机（对齐 model3d_control 的手感）
+ * 缩放 = 改变轨道半径，绝不动模型 scale（动 scale 会把 springbone 拉飞） */
+const camTarget = new THREE.Vector3(0, 0.9, 0);
+let camDist = 3;
+let zoomScale = 1;
+/* yawDeg：水平环绕；pitchDeg：俯仰环绕。默认 0/0 = 正对模型 */
+const orbit = { yawDeg: 0, pitchDeg: 0 };
+const ORBIT_SENS = 0.4;   // 度/像素，和 model3d_control 一致
+
+function applyCamera() {
+  const s = clamp(Number(zoomScale) || 1, 0.35, 2.5);
+  const d = Math.max(camDist / s, camDist * 0.55);
+  const yaw = THREE.MathUtils.degToRad(orbit.yawDeg);
+  const pitch = THREE.MathUtils.degToRad(orbit.pitchDeg);
+  const cp = Math.cos(pitch);
+  camera.position.set(
+    camTarget.x + Math.sin(yaw) * cp * d,
+    camTarget.y + Math.sin(pitch) * d,
+    camTarget.z + Math.cos(yaw) * cp * d
+  );
+  camera.lookAt(camTarget);
+  camera.updateProjectionMatrix();
+}
+
+function applyZoom(scale) {
+  zoomScale = clamp(Number(scale) || 1, 0.35, 2.5);
+  applyCamera();
+}
+
+/* 只复位轨道角（走动时用，保留用户的缩放） */
+function resetOrbit() {
+  orbit.yawDeg = 0;
+  orbit.pitchDeg = 0;
+  applyCamera();
+}
+
+/* 重置视角：轨道角与缩放都回到默认 */
+function resetView() {
+  orbit.yawDeg = 0;
+  orbit.pitchDeg = 0;
+  zoomScale = settings.scale || 1;
+  wheelScale = zoomScale;
+  applyCamera();
+  setScaleLabel(zoomScale);
+}
+
+/* 计算「手臂自然下垂」的四元数：把 上臂→下臂 的方向转到世界向下，
+ * 再换算回该骨骼父空间的局部旋转，跟模型自身的初始朝向无关。 */
+function computeArmBase(upperKey, lowerKey, side) {
+  const u = NORM.get(upperKey);
+  const l = NORM.get(lowerKey);
+  if (!u || !l) return null;
+  u.updateWorldMatrix(true, true);
+  const up = u.getWorldPosition(new THREE.Vector3());
+  const lo = l.getWorldPosition(new THREE.Vector3());
+  const cur = lo.sub(up).normalize();
+
+  // 用当前（T/A 姿态）手臂朝向判断这侧在世界的哪一边，避免 VRM0/VRM1 镜像差异
+  const sx = Math.sign(cur.x) || side;
+  const target = new THREE.Vector3(0.34 * sx, -1, 0.12).normalize();
+  const delta = new THREE.Quaternion().setFromUnitVectors(cur, target);
+
+  const parentQ = u.parent.getWorldQuaternion(new THREE.Quaternion());
+  const localDelta = parentQ.clone().invert().multiply(delta).multiply(parentQ);
+  return u.quaternion.clone().premultiply(localDelta).normalize();
+}
+
+/* ============================ 渲染循环 ============================ */
+let lastFrame = performance.now();
+let acc = 0;
+
+function loop(now) {
+  requestAnimationFrame(loop);
+  const dtRaw = clock.getDelta();
+
+  // 帧率上限：用累加器，别把余量丢掉（丢余量会让动画时间比真实时间慢）
+  const minDt = 1000 / Math.max(15, settings.fpsLimit);
+  acc += dtRaw * 1000;
+  if (acc < minDt) return;
+  const dt = Math.min(acc / 1000, 0.05);
+  acc = 0;
+
+  if (state.ready) {
+    // 眨眼
+    base.blinkTimer -= dt;
+    if (base.blinkTimer <= 0) { base.blinkPhase = 0; base.blinkTimer = 2.6 + Math.random() * 3.6; }
+    let blink = 0;
+    if (base.blinkPhase >= 0) {
+      base.blinkPhase += dt / 0.12;
+      blink = Math.sin(Math.min(Math.PI, base.blinkPhase * Math.PI));
+      if (base.blinkPhase >= 1) base.blinkPhase = -1;
+    }
+
+    updateStream(now);
+    updateSway(dt);
+    updateWalk(dt);
+    updateFacing(dt);
+    if (state.life !== false) {
+      const life = composeLife(dt);
+      applyLife(life, blink, dt);
+      recordTrace(life);
+    }
+    mixer?.update(dt);
+    vrm.update(dt);
+    applyStreamOverrides();
+    updateRegions();
+    updateBubblePosition();
+  }
+
+  // 命中探测：渲染前挂请求，渲染后读像素（此时帧缓冲还没被提交）
+  if (state.ready && !probeRequest && hoverPoint.inside && !panelOpen()) {
+    probeRequest = { x: hoverPoint.x, y: hoverPoint.y };
+  }
+  renderer.render(scene, camera);
+
+  if (coverageRequest) {
+    const req = coverageRequest;
+    coverageRequest = null;
+    try { req.resolve(sampleCoverage(req.step)); } catch (_) { req.resolve(null); }
+  }
+
+  if (probeRequest) {
+    const { x, y, res } = probeRequest;
+    probeRequest = null;
+    let alpha = 0;
+    try {
+      const gl = renderer.getContext();
+      const dpr = renderer.getPixelRatio();
+      const px = clamp(Math.round(x * dpr), 0, Math.round(renderer.domElement.width) - 1);
+      const py = clamp(Math.round((window.innerHeight - y) * dpr), 0, Math.round(renderer.domElement.height) - 1);
+      const buf = new Uint8Array(4);
+      gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+      alpha = buf[3];
+    } catch (e) {
+      alpha = 0;
+    }
+    // 滞回 + 连续两帧一致才改判定：边缘半透明像素不会让窗口在「可点/穿透」之间来回跳
+    const thr = hovering ? 3 : 16;
+    const raw = alpha > thr;
+    if (raw !== hovering) {
+      hitPending++;
+      if (hitPending >= 2) { hovering = raw; hitPending = 0; }
+    } else {
+      hitPending = 0;
+    }
+    const hit = hovering;
+    if (res) res({ alpha, hit });
+    document.body.style.cursor = hit ? 'grab' : 'default';
+    const capture = hit || panelOpen();
+    if (capture !== lastCaptureSent) {
+      lastCaptureSent = capture;
+      window.pet.reportHit(capture);
+    }
+  }
+}
+
+/* ============================ 鼠标 ============================ */
+let ignoring = true;
+let hovering = false;
+let dragging = false;
+let dragMoved = 0;
+let lastScreen = null;
+let wheelScale = settings.scale;
+
+/* 命中判定：不再依赖 raycast（蒙皮网格 + 透明材质下不可靠），
+ * 改成渲染后读 1 像素的 alpha —— 只在模型真正有像素的地方接管鼠标。 */
+let probeRequest = null;   // {x, y, res?}
+let coverageRequest = null; // {step, resolve} 整帧 alpha 采样请求（面板避让模型用）
+const hoverPoint = { x: -1, y: -1, inside: false, dirty: false };
+let lastCaptureSent = null;
+let hitPending = 0;
+let hoverSeen = 0;
+
+/* 主进程 30Hz 上报全局光标位置（不依赖 mousemove 转发） */
+window.pet.onHoverPoint((p) => {
+  hoverSeen++;
+  hoverPoint.x = p.x;
+  hoverPoint.y = p.y;
+  hoverPoint.inside = !!p.inside;
+  if (p.inside) updatePointerWorld(p.x, p.y);
+  if (panelOpen()) window.pet.reportHit(true);
+});
+
+function setIgnoreMouse(ignore) {
+  if (ignore === ignoring) return;
+  ignoring = ignore;
+  window.pet.setIgnoreMouse(ignore);
+}
+
+function probeAt(x, y) {
+  return new Promise((res) => { probeRequest = { x, y, res }; });
+}
+
+function runProbe() {
+  if (!probeRequest || !state.ready) return;
+  const { x, y, res } = probeRequest;
+  probeRequest = null;
+  let alpha = 0;
+  try {
+    const gl = renderer.getContext();
+    const dpr = renderer.getPixelRatio();
+    const px = clamp(Math.round(x * dpr), 0, Math.round(renderer.domElement.width) - 1);
+    const py = clamp(Math.round((window.innerHeight - y) * dpr), 0, Math.round(renderer.domElement.height) - 1);
+    const buf = new Uint8Array(4);
+    gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+    alpha = buf[3];
+  } catch (e) {
+    alpha = 0;
+  }
+  const hit = alpha > 8;
+  if (res) res({ alpha, hit });
+  return hit;
+}
+
+function updatePointerWorld(clientX, clientY) {
+  pointerNDC.x = (clientX / window.innerWidth) * 2 - 1;
+  pointerNDC.y = -(clientY / window.innerHeight) * 2 + 1;
+  const v = new THREE.Vector3(pointerNDC.x, pointerNDC.y, 0.5).unproject(camera);
+  const dir = v.sub(camera.position).normalize();
+  // 用「过模型中心、垂直于视线」的平面求交：轨道转到侧面时也不会算飞
+  const fwd = camera.getWorldDirection(new THREE.Vector3());
+  const denom = dir.dot(fwd);
+  const t = Math.abs(denom) > 1e-3 ? camTarget.clone().sub(camera.position).dot(fwd) / denom : 5;
+  pointerWorld.copy(camera.position).add(dir.multiplyScalar(Math.max(0.2, t)));
+  // 模型在窗口内平移过，换算成「模型局部」坐标，热区/撸头/视线才对得上
+  pointerWorld.x -= walk.offset;
+  lastPointerAt = performance.now();
+}
+
+window.addEventListener('mousemove', (e) => {
+  if (orbiting && lastScreen) {
+    const dx = e.screenX - lastScreen.x, dy = e.screenY - lastScreen.y;
+    // 与 model3d_control 一致：绕模型中心轨道旋转，0.4°/px，右拖模型左转
+    orbit.yawDeg -= dx * ORBIT_SENS;
+    orbit.pitchDeg = clamp(orbit.pitchDeg + dy * ORBIT_SENS, -89, 89);
+    applyCamera();
+    lastScreen = { x: e.screenX, y: e.screenY };
+    return;
+  }
+  if (dragging && lastScreen) {
+    const dx = e.screenX - lastScreen.x, dy = e.screenY - lastScreen.y;
+    dragMoved += Math.abs(dx) + Math.abs(dy);
+    sway.vel.x = dx;
+    sway.vel.y = dy;
+    window.pet.dragWindow(dx, dy);
+    lastScreen = { x: e.screenX, y: e.screenY };
+    hoverPoint.dirty = true;
+    return;
+  }
+  updatePointerWorld(e.clientX, e.clientY);
+  hoverPoint.x = e.clientX;
+  hoverPoint.y = e.clientY;
+  hoverPoint.inside = true;
+  hoverPoint.dirty = true;
+  if (panelOpen()) setIgnoreMouse(false);
+});
+
+window.addEventListener('mouseleave', () => {
+  hoverPoint.inside = false;
+  hoverPoint.dirty = true;
+});
+
+window.addEventListener('mousedown', (e) => {
+  // 菜单 / 模型库 / 动画库 / 设置面板上的点击只交给它们自己，不进入拖拽
+  if (e.target.closest('#ctxmenu, #modellib, #animlib, #panel')) return;
+  if (ctxmenu.classList.contains('show')) { closeCtx(); return; }
+  if (modellib.classList.contains('show')) { closeModelLib(); return; }
+  if (animlib.classList.contains('show')) { closeAnimLib(); return; }
+  if (e.button === 1) {
+    // 中键：自由旋转模型视角（不移动窗口）
+    e.preventDefault();
+    orbiting = true;
+    lastScreen = { x: e.screenX, y: e.screenY };
+    document.body.style.cursor = 'grabbing';
+    return;
+  }
+  if (e.button !== 0) return;
+  updatePointerWorld(e.clientX, e.clientY);
+  if (!hovering && !panelOpen()) return;
+  // 被抓住就停下脚步
+  stopWalk();
+  dragging = true;
+  dragMoved = 0;
+  lastScreen = { x: e.screenX, y: e.screenY };
+});
+
+window.addEventListener('mouseup', () => {
+  if (orbiting) { orbiting = false; lastScreen = null; document.body.style.cursor = 'default'; return; }
+  if (dragging && dragMoved < 4) {
+    // 点一下没拖动 = 摸头
+    startAction('pat');
+  }
+  dragging = false;
+  lastScreen = null;
+  hoverPoint.dirty = true;
+});
+
+window.addEventListener('wheel', (e) => {
+  // 菜单 / 模型库 / 设置面板上的滚轮留给它们自己滚动，绝不动模型
+  if (e.target.closest('#ctxmenu, #modellib, #animlib, #panel')) return;
+  // 有面板开着时，窗口里其它位置滚轮也不缩放，避免误操作把模型滚小
+  if (panelOpen()) return;
+  if (!hovering) return;
+  wheelScale = clamp(wheelScale - e.deltaY * 0.001, 0.5, 2.0);
+  applyZoom(wheelScale);
+  setScaleLabel(wheelScale);
+  e.preventDefault();
+}, { passive: false });
+
+window.addEventListener('contextmenu', (e) => {
+  if (!hovering && !panelOpen()) return;
+  e.preventDefault();
+  if (ctxmenu.classList.contains('show') || e.target.closest('#ctxmenu, #modellib, #animlib, #panel')) { closeCtx(); return; }
+  openCtx(e.clientX, e.clientY);
+});
+
+/* ============================ 右键菜单 ============================ */
+let ctxAt = { x: 0, y: 0 };   // 右键落点，动画库面板要贴着它出现
+
+function openCtx(x, y) {
+  ctxAt = { x, y };
+  ctxmenu.classList.add('show');
+  // 先显示再量尺寸，才能把菜单夹在窗口内
+  const r = ctxmenu.getBoundingClientRect();
+  ctxmenu.style.left = clamp(x, 4, window.innerWidth - r.width - 4) + 'px';
+  ctxmenu.style.top = clamp(y, 4, window.innerHeight - r.height - 4) + 'px';
+  setIgnoreMouse(false);
+}
+
+function closeCtx() {
+  ctxmenu.classList.remove('show');
+  if (!panelOpen()) hoverPoint.dirty = true;
+}
+
+ctxmenu.addEventListener('click', (e) => {
+  const it = e.target.closest('.mi');
+  if (!it) return;
+  const act = it.dataset.act;
+  closeCtx();
+  if (act === 'lib') openModelLib();
+  else if (act === 'anim') openAnimLib(ctxAt.x, ctxAt.y);
+  else if (act === 'settings') togglePanel();
+  else if (act === 'view') { resetView(); say('视角已重置', 1200); }
+  else if (act === 'quit') window.pet.quit();
+});
+
+/* ============================ 模型库 ============================ */
+const libListEl = document.getElementById('lib-list');
+const libDirEl = document.getElementById('lib-dir');
+let libLoadedOnce = false;
+
+async function openModelLib() {
+  panel.classList.remove('show');   // 两个面板同一位置，别叠在一起
+  animlib.classList.remove('show');
+  modellib.classList.add('show');
+  setIgnoreMouse(false);
+  if (!libLoadedOnce) {
+    libLoadedOnce = true;
+    await scanLib();
+  }
+}
+
+function closeModelLib() {
+  modellib.classList.remove('show');
+  if (!panelOpen()) hoverPoint.dirty = true;
+}
+
+function fmtSize(n) {
+  if (!n) return '';
+  if (n > 1024 * 1024 * 1024) return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+  return (n / 1024 / 1024).toFixed(1) + ' MB';
+}
+
+function renderLib(r) {
+  libListEl.textContent = '';
+  if (!r || !r.ok) {
+    const d = document.createElement('div');
+    d.className = 'lib-empty';
+    d.textContent = (r && r.error) || '扫描失败';
+    libListEl.appendChild(d);
+    return;
+  }
+  libDirEl.textContent = r.dir || '';
+  libDirEl.title = r.dir || '';
+  const items = r.items || [];
+  if (!items.length) {
+    const d = document.createElement('div');
+    d.className = 'lib-empty';
+    d.textContent = '这个文件夹里没有 .vrm 模型';
+    libListEl.appendChild(d);
+    return;
+  }
+  for (const it of items) {
+    const b = document.createElement('div');
+    b.className = 'lib-item' + (it.current ? ' active' : '');
+    const name = document.createElement('b');
+    name.textContent = it.name;
+    const meta = document.createElement('i');
+    const rel = it.dir && r.dir && it.dir !== r.dir ? it.dir.slice(r.dir.length + 1) + ' / ' : '';
+    meta.textContent = rel + fmtSize(it.size);
+    b.appendChild(name);
+    b.appendChild(meta);
+    b.title = it.path;
+    b.addEventListener('click', (e) => { e.stopPropagation(); switchModel(it); });
+    libListEl.appendChild(b);
+  }
+}
+
+async function scanLib(dir) {
+  libListEl.textContent = '';
+  const d = document.createElement('div');
+  d.className = 'lib-empty';
+  d.textContent = '扫描中…';
+  libListEl.appendChild(d);
+  const r = await window.pet.modelLibScan(dir);
+  renderLib(r);
+  return r;
+}
+
+async function switchModel(it) {
+  const r = await window.pet.modelSet(it.path);
+  if (!r || !r.ok) { say('切换失败：' + ((r && r.error) || '未知错误'), 2600); return; }
+  say('正在切换到「' + it.name + '」…', 6000);
+  // 让气泡现一帧再重载，视觉上有个交代
+  setTimeout(() => window.pet.reload(), 280);
+}
+
+document.getElementById('lib-pick').addEventListener('click', async (e) => {
+  e.stopPropagation();
+  const r = await window.pet.modelLibPick();
+  if (r && r.canceled) return;
+  renderLib(r);
+});
+
+document.getElementById('lib-rescan').addEventListener('click', async (e) => {
+  e.stopPropagation();
+  await scanLib();
+});
+
+document.getElementById('lib-close').addEventListener('click', (e) => {
+  e.stopPropagation();
+  closeModelLib();
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'm' || e.key === 'M') togglePanel();
+  if (e.key === 'Escape') { panel.classList.remove('show'); closeCtx(); closeModelLib(); closeAnimLib(); }
+});
+
+/* ============================ 说话气泡 ============================ */
+const bubble = document.getElementById('bubble');
+let bubbleUntil = 0;
+
+function say(text, ms = 3200) {
+  if (!text) return;
+  bubble.textContent = text;
+  bubble.classList.add('show');
+  bubbleUntil = performance.now() + ms;
+}
+
+function updateBubblePosition() {
+  if (performance.now() > bubbleUntil && bubble.classList.contains('show')) bubble.classList.remove('show');
+  if (!bubble.classList.contains('show') || !vrm) return;
+  const head = resolveBone('head');
+  if (!head) return;
+  const p = head.node.getWorldPosition(new THREE.Vector3());
+  p.y += 0.28;
+  p.project(camera);
+  const x = (p.x * 0.5 + 0.5) * window.innerWidth;
+  const y = (-p.y * 0.5 + 0.5) * window.innerHeight;
+  bubble.style.left = clamp(x, 60, window.innerWidth - 60) + 'px';
+  bubble.style.top = clamp(y, 40, window.innerHeight - 20) + 'px';
+}
+
+/* ============================ 设置面板 ============================ */
+const ui = {
+  scale: document.getElementById('s-scale'),
+  idle: document.getElementById('s-idle'),
+  fade: document.getElementById('s-fade'),
+  fps: document.getElementById('s-fps'),
+  top: document.getElementById('s-top'),
+  follow: document.getElementById('s-follow'),
+  walk: document.getElementById('s-walk'),
+  model: document.getElementById('s-model')
+};
+const labels = {
+  scale: document.getElementById('v-scale'),
+  idle: document.getElementById('v-idle'),
+  fade: document.getElementById('v-fade'),
+  fps: document.getElementById('v-fps')
+};
+
+function setScaleLabel(v) { if (labels.scale) labels.scale.textContent = Number(v).toFixed(2); }
+
+function togglePanel() {
+  panel.classList.toggle('show');
+  if (panel.classList.contains('show')) {
+    // 面板打开时不要点击穿透，否则点不到按钮
+    window.pet.setIgnoreMouse(false);
+    ignoring = false;
+    syncUi();
+  }
+}
+
+function syncUi() {
+  ui.scale.value = wheelScale;
+  ui.idle.value = settings.idleInterval;
+  ui.fade.value = settings.transitionMs;
+  ui.fps.value = settings.fpsLimit;
+  ui.top.checked = settings.alwaysOnTop;
+  ui.follow.checked = settings.followMouse;
+  if (ui.walk) ui.walk.checked = settings.walk !== false;
+  ui.model.value = settings.model || '';
+  setScaleLabel(wheelScale);
+  labels.idle.textContent = settings.idleInterval + 's';
+  labels.fade.textContent = settings.transitionMs + 'ms';
+  labels.fps.textContent = String(settings.fpsLimit);
+}
+
+ui.scale.addEventListener('input', () => {
+  wheelScale = Number(ui.scale.value);
+  applyZoom(wheelScale);
+  setScaleLabel(wheelScale);
+});
+ui.idle.addEventListener('input', () => {
+  settings.idleInterval = Number(ui.idle.value);
+  labels.idle.textContent = settings.idleInterval + 's';
+});
+ui.fade.addEventListener('input', () => {
+  settings.transitionMs = Number(ui.fade.value);
+  labels.fade.textContent = settings.transitionMs + 'ms';
+});
+ui.fps.addEventListener('input', () => {
+  settings.fpsLimit = Number(ui.fps.value);
+  labels.fps.textContent = String(settings.fpsLimit);
+});
+
+document.getElementById('b-apply').addEventListener('click', async () => {
+  settings.scale = wheelScale;
+  settings.alwaysOnTop = ui.top.checked;
+  settings.followMouse = ui.follow.checked;
+  settings.walk = ui.walk ? ui.walk.checked : settings.walk;
+  const modelChanged = ui.model.value && ui.model.value !== settings.model;
+  settings.model = ui.model.value || settings.model;
+  await window.pet.saveSettings({ ...settings, model: settings.model });
+  if (modelChanged) window.pet.reload();
+  else say('设置已保存', 1400);
+});
+
+document.getElementById('b-view').addEventListener('click', () => {
+  resetView();
+  say('视角已重置', 1200);
+});
+
+document.getElementById('b-reset').addEventListener('click', async () => {
+  settings = { ...DEFAULT_SETTINGS, model: settings.model };
+  wheelScale = settings.scale;
+  applyZoom(wheelScale);
+  syncUi();
+  await window.pet.saveSettings(settings);
+});
+
+document.getElementById('b-quit').addEventListener('click', () => window.pet.quit());
+
+/* ============================ 动画库 ============================ */
+/* 帧数据来自主进程静态服务 /anims/（目录见 settings.animDir），
+ * 播放直接复用流式覆盖 state.stream，不改动任何骨骼动画逻辑。 */
+const animListEl = document.getElementById('anim-list');
+const animCountEl = document.getElementById('v-anim');
+const animBtnLoop = document.getElementById('b-anim-loop');
+const animBtnStop = document.getElementById('b-anim-stop');
+const animBtnReload = document.getElementById('b-anim-reload');
+
+const ANIM_NICE = {
+  bow: '鞠躬', bye: '再见', byebye: '挥手告别', call: '招手', dash: '冲刺',
+  dance_long: '长舞蹈', dance_short: '舞蹈', guide: '引路', kick: '踢腿', punch: '出拳',
+  raise_both_hands: '双手举起', raise_right_hand: '举手', respond: '应答', run: '跑步', slash: '挥砍',
+  walk: '走路', walk_back: '后退', walk_left: '左走', walk_right: '右走',
+  walk_turn_left: '左转身', walk_turn_right: '右转身',
+  wave_both_hands: '双手挥', wave_left_hand: '左手挥', wave_right_hand: '右手挥',
+  // VRMA
+  angry: '生气', blush: '脸红', clapping: '鼓掌', goodbye: '再见', jump: '跳一下', lookaround: '张望',
+  relax: '放松', sad: '难过', sleepy: '犯困', surprised: '惊讶', thinking: '思考',
+  vrma_01: '全身展示', vrma_02: '打招呼', vrma_03: '剪刀手', different_pose: '换姿势',
+  'three-vrm-test': '测试片'
+};
+
+const anim = {
+  source: 'bvh',            // 'bvh' | 'vrma'
+  index: { bvh: null, vrma: null },
+  dirs: { bvh: '', vrma: '' },
+  err: { bvh: null, vrma: null },
+  current: null, curSource: null, loop: false,
+  cache: new Map(),         // BVH 帧数据
+  clipCache: new Map(),     // VRMA AnimationClip
+  action: null, clip: null, timer: null, token: 0, walkWas: true, finHandler: null
+};
+
+/* VRMA 用独立的 loader（插件只对 .vrma 起作用，混进模型那个 loader 也没问题，
+ * 但分开更干净，模型重载时不会互相影响） */
+const vrmaLoader = new GLTFLoader();
+vrmaLoader.register((parser) => new VRMAnimationLoaderPlugin(parser));
+
+function animLabel(name) {
+  const k = String(name).replace(/_normal$/, '');
+  return ANIM_NICE[k.toLowerCase()] || k.replace(/_/g, ' ');
+}
+
+function animItems() {
+  return anim.index[anim.source] || [];
+}
+
+function renderAnimList() {
+  if (!animListEl) return;
+  animListEl.textContent = '';
+  const items = animItems();
+  const err = anim.err[anim.source];
+  if (!items.length) {
+    const d = document.createElement('div');
+    d.className = 'anim-empty';
+    d.textContent = err ? '读取失败：' + (err.message || err) : (anim.source === 'vrma' ? '还没有 .vrma 文件' : '动画库为空');
+    animListEl.appendChild(d);
+    if (animCountEl) animCountEl.textContent = '0 个';
+    return;
+  }
+  for (const it of items) {
+    const key = it.id || it.name;
+    const on = anim.current === key && anim.curSource === anim.source;
+    const b = document.createElement('div');
+    b.className = 'anim-item' + (on ? ' active' : '');
+    b.textContent = animLabel(key);
+    const bits = [key, (it.duration_ms / 1000).toFixed(1) + 's', (it.bones || '') + '骨'];
+    if (it.frames) bits.push(it.frames + '帧');
+    if (it.expressions) bits.push('表情' + it.expressions);
+    b.title = bits.join('  ·  ');
+    b.addEventListener('click', (e) => { e.stopPropagation(); playAnim(key); });
+    animListEl.appendChild(b);
+  }
+  if (animCountEl) animCountEl.textContent = items.length + ' 个';
+}
+
+async function loadAnimIndex(force) {
+  const q = force ? '?t=' + Date.now() : '';
+  const grab = async (url, key) => {
+    try {
+      const r = await fetch(url + q, { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const j = await r.json();
+      anim.index[key] = j.items || [];
+      anim.dirs[key] = j.dir || '';
+      anim.err[key] = null;
+    } catch (e) {
+      anim.index[key] = [];
+      anim.err[key] = e;
+    }
+  };
+  await Promise.all([grab('/anims/index.json', 'bvh'), grab('/vrma/index.json', 'vrma')]);
+  updateDirLabels();
+  renderAnimList();
+}
+
+/* ---------------- 面板开合 / 目录选择 ---------------- */
+const alibDirBvh = document.getElementById('alib-dir-bvh');
+const alibDirVrma = document.getElementById('alib-dir-vrma');
+
+function updateDirLabels() {
+  if (alibDirBvh) { alibDirBvh.textContent = anim.dirs.bvh || '未选择'; alibDirBvh.title = anim.dirs.bvh || ''; }
+  if (alibDirVrma) { alibDirVrma.textContent = anim.dirs.vrma || '未选择'; alibDirVrma.title = anim.dirs.vrma || ''; }
+}
+
+/* 整帧读一次 alpha，降采样成占据网格：用来判断面板会不会压住模型。
+ * 单次 readPixels（约 1.5MB）比逐像素探测快两个数量级。 */
+function sampleCoverage(step) {
+  const gl = renderer.getContext();
+  const W = renderer.domElement.width;
+  const H = renderer.domElement.height;
+  const buf = new Uint8Array(W * H * 4);
+  gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+  const dpr = renderer.getPixelRatio();
+  const cellPx = Math.max(2, Math.round(step * dpr));
+  const cols = Math.ceil(W / cellPx);
+  const rows = Math.ceil(H / cellPx);
+  const grid = new Uint8Array(cols * rows);
+  for (let gy = 0; gy < rows; gy++) {
+    for (let gx = 0; gx < cols; gx++) {
+      const px = Math.min(W - 1, gx * cellPx + (cellPx >> 1));
+      // readPixels 是上下颠倒的，换算成「屏幕 y 向下」
+      const rowFromBottom = rows - 1 - gy;
+      const py = Math.min(H - 1, rowFromBottom * cellPx + (cellPx >> 1));
+      grid[gy * cols + gx] = buf[(py * W + px) * 4 + 3] > 8 ? 1 : 0;
+    }
+  }
+  return { grid, cols, rows, cell: step };
+}
+
+function requestCoverage(step = 16) {
+  return new Promise((resolve) => { coverageRequest = { step, resolve }; });
+}
+
+/* rect 内被模型占住的格子比例（0~1） */
+function coverageRatio(cov, x, y, w, h) {
+  if (!cov || !cov.cols) return 0;
+  const c = cov.cell;
+  const gx0 = clamp(Math.floor(x / c), 0, cov.cols - 1);
+  const gx1 = clamp(Math.ceil((x + w) / c), 0, cov.cols - 1);
+  const gy0 = clamp(Math.floor(y / c), 0, cov.rows - 1);
+  const gy1 = clamp(Math.ceil((y + h) / c), 0, cov.rows - 1);
+  let hit = 0, total = 0;
+  for (let gy = gy0; gy <= gy1; gy++) {
+    for (let gx = gx0; gx <= gx1; gx++) {
+      total++;
+      if (cov.grid[gy * cov.cols + gx]) hit++;
+    }
+  }
+  return total ? hit / total : 0;
+}
+
+/* 贴着鼠标落点摆，压模型越少越优先，其次才是离鼠标近 */
+function pickAnimPos(mx, my, w, h, cov) {
+  const W = window.innerWidth;
+  const H = window.innerHeight;
+  const pad = 8, off = 12;
+  const cands = [
+    [mx + off, my + off],
+    [mx - w - off, my + off],
+    [mx + off, my - h - off],
+    [mx - w - off, my - h - off],
+    [mx + off, my - h / 2],
+    [mx - w - off, my - h / 2],
+    [W - w - pad, H - h - pad],
+    [pad, H - h - pad],
+    [W - w - pad, pad],
+    [pad, pad]
+  ];
+  let best = null;
+  for (const [cx, cy] of cands) {
+    const x = clamp(cx, pad, Math.max(pad, W - w - pad));
+    const y = clamp(cy, pad, Math.max(pad, H - h - pad));
+    const cover = coverageRatio(cov, x, y, w, h);
+    const dx = Math.max(0, x - mx, mx - (x + w));
+    const dy = Math.max(0, y - my, my - (y + h));
+    const dist = Math.hypot(dx, dy);
+    const score = cover + (dist / (W + H)) * 0.35;
+    if (!best || score < best.score - 1e-6) best = { x, y, score, cover, dist };
+  }
+  return best;
+}
+
+async function openAnimLib(mx, my) {
+  panel.classList.remove('show');
+  modellib.classList.remove('show');
+  setIgnoreMouse(false);
+
+  // 先隐形上屏量尺寸（隐藏只影响绘制，不影响布局）
+  animlib.style.visibility = 'hidden';
+  animlib.classList.add('show');
+  const rect = animlib.getBoundingClientRect();
+  const anchor = {
+    x: Number.isFinite(mx) ? mx : window.innerWidth * 0.5,
+    y: Number.isFinite(my) ? my : window.innerHeight * 0.5
+  };
+  // 模型没渲染时别把面板吊死：400ms 拿不到采样就按「无遮挡」处理
+  const cov = await Promise.race([
+    requestCoverage(16),
+    new Promise((res) => setTimeout(() => res(null), 400))
+  ]);
+  const pos = pickAnimPos(anchor.x, anchor.y, rect.width, rect.height, cov);
+  animlib.style.left = pos.x + 'px';
+  animlib.style.top = pos.y + 'px';
+  animlib.style.visibility = '';
+
+  updateDirLabels();
+  await loadAnimIndex(true);
+}
+
+function closeAnimLib() {
+  animlib.classList.remove('show');
+  if (!panelOpen()) hoverPoint.dirty = true;
+}
+
+async function fetchAnimData(name) {
+  if (anim.cache.has(name)) return anim.cache.get(name);
+  const r = await fetch('/anims/' + encodeURIComponent(name) + '.json', { cache: 'no-store' });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const j = await r.json();
+  if (!Array.isArray(j.params) || !Array.isArray(j.values)) throw new Error('帧数据格式不对');
+  anim.cache.set(name, j);
+  return j;
+}
+
+/* 收尾：从末帧缓出到静止姿（借流式通道做淡出，避免硬切回待机）
+ * 用 (1-t)² 的减速曲线 + 360ms：线性归零在尾巴上会「突然停住」 */
+function fadeOutStream(prev) {
+  const last = prev.frames[prev.frames.length - 1];
+  if (!last) return null;
+  const n = 18, rows = [];
+  for (let i = 1; i <= n; i++) {
+    const t = i / n;
+    const k = 1 - Math.pow(1 - t, 2);
+    rows.push(last.map((v) => (typeof v === 'number' ? v * (1 - k) : v)));
+  }
+  return newStream({ stream_data: { params: prev.params, values: rows, interval: 20, repeat: false, fade_ms: 0 } });
+}
+
+function clearStreamNow() {
+  state.stream = null;
+  state.overrides.clear();
+  state.streamMorphs.clear();
+}
+
+/* ---------------- VRMA ---------------- */
+async function loadVrmaClip(name) {
+  if (anim.clipCache.has(name)) return anim.clipCache.get(name);
+  if (!vrm) throw new Error('模型还没加载');
+  const gltf = await vrmaLoader.loadAsync('/vrma/' + encodeURIComponent(name) + '.vrma');
+  const va = (gltf.userData.vrmAnimations || [])[0];
+  if (!va) throw new Error('文件里没有 VRM Animation');
+  const clip = createVRMAnimationClip(va, vrm);
+  // hips 位移只留竖直分量：横向位移会让桌宠在窗口里飘走（桌宠不走地面位移）
+  const hips = vrm.humanoid.getNormalizedBoneNode('hips');
+  if (hips) {
+    for (const tr of clip.tracks) {
+      if (tr.name === hips.name + '.position' && tr.values.length >= 3) {
+        for (let i = 0; i < tr.values.length; i += 3) { tr.values[i] = 0; tr.values[i + 2] = 0; }
+      }
+    }
+  }
+  anim.clipCache.set(name, clip);
+  return clip;
+}
+
+function detachFin() {
+  if (anim.finHandler && mixer) { try { mixer.removeEventListener('finished', anim.finHandler); } catch (_) {} }
+  anim.finHandler = null;
+}
+
+function stopAction(fade = 0.4) {
+  const act = anim.action;
+  const clip = anim.clip;
+  anim.action = null;
+  anim.clip = null;
+  detachFin();
+  if (!act) return;
+  // fade<=0.15 表示「马上换下一个动画」，不需要收势，新动画会立刻盖上来。
+  // 其余情况先拍下当前姿态，再让 mixer 立刻解绑：解绑会 restoreOriginalState()
+  // 写回绑定时旧快照，但下一帧 applyLife 会用拍下来的姿态接住，看不到跳变。
+  if (fade > 0.15) captureSettle(fade);
+  try { act.stop(); } catch (_) {}
+  if (mixer && clip) { try { mixer.uncacheClip(clip); } catch (_) {} }
+}
+
+/* ---------------- 播放 ---------------- */
+function beginAnimCommon() {
+  anim.token++;
+  clearTimeout(anim.timer);
+  detachFin();
+  clearSettle();                // 新动画从干净姿态起步，别和上一段收势打架
+  // 播放期间关掉自主走动，否则会一边跳舞一边横移
+  anim.walkWas = walk.enabled !== false;
+  if (walk.on) stopWalk();
+  walk.enabled = false;
+}
+
+async function playAnim(name) {
+  if (anim.current === name && anim.curSource === anim.source) return stopAnim();
+  return anim.source === 'vrma' ? playVrma(name) : playBvh(name);
+}
+
+async function playBvh(name) {
+  let data;
+  try {
+    data = await fetchAnimData(name);
+  } catch (e) {
+    say('动画载入失败：' + name, 2400);
+    return { ok: false, error: String(e && e.message || e) };
+  }
+  beginAnimCommon();
+  stopAction(0);                // 两种动画互斥（交接，不需要收势）
+  anim.current = name;
+  anim.curSource = 'bvh';
+  clearStreamNow();
+  state.stream = newStream({
+    stream_data: {
+      params: data.params,
+      values: data.values,
+      interval: data.interval_ms || (1000 / (data.fps || 30)),
+      repeat: anim.loop,
+      fade_ms: 200
+    }
+  });
+  const durMs = (data.interval_ms || 33) * data.values.length;
+  if (!anim.loop) {
+    const tok = anim.token;
+    anim.timer = setTimeout(() => { if (tok === anim.token) stopAnim(); }, durMs + 120);
+  }
+  renderAnimList();
+  return { ok: true, source: 'bvh', name, frames: data.values.length, duration_ms: Math.round(durMs), loop: anim.loop };
+}
+
+async function playVrma(name) {
+  if (!vrm || !mixer) { say('模型还没加载完', 1600); return { ok: false, error: 'not ready' }; }
+  let clip;
+  try {
+    clip = await loadVrmaClip(name);
+  } catch (e) {
+    say('VRMA 载入失败：' + name, 2400);
+    return { ok: false, error: String(e && e.message || e) };
+  }
+  beginAnimCommon();
+  clearStreamNow();             // 两种动画互斥
+  stopAction(0);
+
+  const act = mixer.clipAction(clip);
+  act.reset();
+  act.setLoop(anim.loop ? THREE.LoopRepeat : THREE.LoopOnce, anim.loop ? Infinity : 1);
+  act.clampWhenFinished = true;
+  act.fadeIn(0.25).play();
+  anim.action = act;
+  anim.clip = clip;
+  anim.current = name;
+  anim.curSource = 'vrma';
+
+  if (!anim.loop) {
+    const tok = anim.token;
+    // 用 mixer 的 finished 事件收势：片子一播完就开始回静息，
+    // 而不是僵在末帧上等定时器（那段「停住不动」最像卡顿）。
+    anim.finHandler = (e) => {
+      if (e.action !== act) return;
+      detachFin();
+      if (tok === anim.token && anim.current) stopAnim();
+    };
+    mixer.addEventListener('finished', anim.finHandler);
+    // 兜底：万一 finished 没触发，也在片尾后收势
+    anim.timer = setTimeout(() => { if (tok === anim.token) stopAnim(); }, clip.duration * 1000 + 400);
+  }
+  renderAnimList();
+  return { ok: true, source: 'vrma', name, duration_ms: Math.round(clip.duration * 1000), tracks: clip.tracks.length, loop: anim.loop };
+}
+
+function stopAnim() {
+  anim.token++;
+  clearTimeout(anim.timer);
+  const had = !!anim.current;
+  anim.current = null;
+  anim.curSource = null;
+  stopAction();
+  if (state.stream) {
+    const prev = state.stream;
+    const fade = fadeOutStream(prev);
+    if (fade) {
+      const tok = anim.token;
+      state.stream = fade;
+      setTimeout(() => { if (tok === anim.token) clearStreamNow(); }, 18 * 20 + 100);
+    } else {
+      clearStreamNow();
+    }
+  }
+  if (anim.walkWas !== undefined) walk.enabled = anim.walkWas;
+  renderAnimList();
+  return { ok: true, was: had };
+}
+
+/* ---------------- 控件 ---------------- */
+const animTabs = [...document.querySelectorAll('.anim-tab')];
+function switchSource(src) {
+  anim.source = src;
+  for (const t of animTabs) t.classList.toggle('on', t.dataset.src === src);
+  renderAnimList();
+}
+for (const t of animTabs) {
+  t.addEventListener('click', (e) => { e.stopPropagation(); switchSource(t.dataset.src); });
+  t.addEventListener('mousedown', (e) => e.stopPropagation());
+}
+
+/* 选动画库目录：改的是主进程 settings.animDir / vrmaDir，选完就地刷新清单 */
+for (const [id, kind] of [['alib-pick-bvh', 'bvh'], ['alib-pick-vrma', 'vrma']]) {
+  const btn = document.getElementById(id);
+  if (!btn) continue;
+  btn.addEventListener('mousedown', (e) => e.stopPropagation());
+  btn.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    if (!window.pet.animLibPick) return;
+    btn.disabled = true;
+    try {
+      const r = await window.pet.animLibPick(kind);
+      if (r && r.ok) {
+        anim.index[kind] = r.items || [];
+        anim.dirs[kind] = r.dir || '';
+        anim.err[kind] = null;
+        anim.cache.clear();
+        anim.clipCache.clear();
+        switchSource(kind);
+        updateDirLabels();
+        say(`已切到${kind === 'vrma' ? ' VRMA ' : ' BVH '}目录：${(r.items || []).length} 个`, 1800);
+      } else if (r && !r.canceled) {
+        say('目录切换失败：' + (r.error || '未知错误'), 2000);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+const alibClose = document.getElementById('alib-close');
+if (alibClose) alibClose.addEventListener('click', (e) => { e.stopPropagation(); closeAnimLib(); });
+
+if (animBtnStop) animBtnStop.addEventListener('click', () => { stopAnim(); say('动作已停', 900); });
+// 点动画库不要触发窗口拖动/摸头（窗口的 mousedown 会冒泡到 dragging 逻辑）
+if (animListEl) animListEl.addEventListener('mousedown', (e) => e.stopPropagation());
+for (const b of [animBtnLoop, animBtnStop, animBtnReload]) {
+  if (b) b.addEventListener('mousedown', (e) => e.stopPropagation());
+}
+if (animBtnReload) animBtnReload.addEventListener('click', async () => {
+  anim.cache.clear();
+  anim.clipCache.clear();
+  await loadAnimIndex(true);
+  say('动画库已刷新', 1100);
+});
+if (animBtnLoop) animBtnLoop.addEventListener('click', () => {
+  anim.loop = !anim.loop;
+  animBtnLoop.classList.toggle('on', anim.loop);
+  if (anim.current) {
+    // 切换循环立刻生效：重播当前动画
+    const cur = anim.current, src = anim.curSource;
+    anim.current = null;
+    stopAction(0.12);
+    clearStreamNow();
+    if (src === 'vrma') playVrma(cur); else playBvh(cur);
+  }
+  say(anim.loop ? '循环播放：开' : '循环播放：关', 1000);
+});
+
+/* 面板第一次打开时拉清单（loadAnimIndex 定义在下方，靠函数提升 + 调用时机在事件里） */
+
+/* ============================ 桥命令 ============================ */
+window.pet.onCommand(async (msg) => {
+  const reply = (ok, result, error) => window.pet.reply({ id: msg.id, ok, result, error });
+  try {
+    switch (msg.cmd) {
+      case 'sys.info':
+        return reply(true, {
+          model: state.modelName, metaVersion: state.metaVersion, bones: state.bones,
+          ready: state.ready, streaming: !!state.stream, frames: state.stream ? state.stream.frames.length : 0,
+          actions: Object.keys(ACTIONS)
+        });
+
+      case 'bone.list':
+        return reply(true, { total: BONES.size, aliases: [...ALIAS.keys()], bones: [...BONES.keys()].slice(0, msg.limit || 400) });
+
+      case 'state.get':
+        return reply(true, {
+          streaming: !!state.stream,
+          params: state.stream ? state.stream.params : [],
+          frames: state.stream ? state.stream.frames.length : 0,
+          action: brain.current ? brain.current.name : null,
+          settings
+        });
+
+      /* 调试：按帧记录动作层角度，用来定位姿态瞬跳 */
+      case 'trace.start':
+        traceBuf = [];
+        return reply(true, { ok: true });
+
+      case 'trace.get':
+        return reply(true, { frames: traceBuf ? traceBuf.slice(-(msg.n || 200)) : null });
+
+      case 'start_stream':
+        state.stream = newStream(msg);
+        return reply(true, { params: state.stream.params.length, frames: state.stream.frames.length });
+
+      case 'append_frames': {
+        if (!state.stream) return reply(false, null, 'no active stream');
+        const rows = msg.values || msg.values_only || [];
+        if (Array.isArray(rows) && rows.length && Array.isArray(rows[0])) for (const r of rows) state.stream.frames.push(r.slice());
+        if (msg.eof) state.stream.repeat = false;
+        return reply(true, { frames: state.stream.frames.length });
+      }
+
+      case 'stop_stream':
+        state.stream = null;
+        state.overrides.clear();
+        state.streamMorphs.clear();
+        return reply(true, { ok: true });
+
+      case 'action.list':
+        return reply(true, { actions: Object.keys(ACTIONS), idlePool: IDLE_POOL });
+
+      case 'action.play': {
+        const name = msg.name || msg.action;
+        if (!ACTIONS[name]) return reply(false, null, 'unknown action: ' + name + '; available: ' + Object.keys(ACTIONS).join(','));
+        startAction(name);
+        return reply(true, { action: name, dur: ACTIONS[name].dur });
+      }
+
+      case 'say':
+        say(msg.text || msg.message || '', msg.duration_ms || 3200);
+        return reply(true, { ok: true });
+
+      case 'anim.list': {
+        if (!anim.index.bvh && !anim.index.vrma) await loadAnimIndex();
+        return reply(true, {
+          loop: anim.loop, source: anim.source, current: anim.current,
+          bvh: { dir: anim.dirs.bvh, items: anim.index.bvh || [] },
+          vrma: { dir: anim.dirs.vrma, items: anim.index.vrma || [] }
+        });
+      }
+
+      case 'anim.play': {
+        if (msg.source === 'bvh' || msg.source === 'vrma') switchSource(msg.source);
+        const r = await playAnim(msg.name || msg.anim);
+        return reply(!!r && r.ok !== false, r, r && r.error);
+      }
+
+      case 'anim.stop':
+        return reply(true, stopAnim());
+
+      case 'hit.probe': {
+        const nx = msg.x ?? 0.5, ny = msg.y ?? 0.5;
+        const r = await probeAt(nx * window.innerWidth, ny * window.innerHeight);
+        return reply(true, { ...r, ignoring, hovering, panelOpen: panelOpen(), hoverSeen, captures: lastCaptureSent });
+      }
+
+      case 'life.enable': {
+        state.life = msg.on !== false;
+        if (!state.life) {
+          clearSettle();
+          for (const [k, n] of NORM) { const r = NORM_REST.get(k); if (r) n.quaternion.copy(r); }
+        }
+        return reply(true, { life: state.life });
+      }
+
+      case 'bone.sample': {
+        const name = msg.name || 'head';
+        const n = NORM.get(name) || resolveBone(name)?.node;
+        if (!n) return reply(false, null, 'bone not found: ' + name);
+        const wp = n.getWorldPosition(new THREE.Vector3());
+        return reply(true, {
+          name, x: +wp.x.toFixed(5), y: +wp.y.toFixed(5), z: +wp.z.toFixed(5),
+          action: brain.current ? brain.current.name : null, t: +base.t.toFixed(2)
+        });
+      }
+
+      case 'walk.enable': {
+        walk.enabled = msg.on !== false;
+        if (!walk.enabled && walk.on) { walk.on = false; window.pet.walkStop?.(); }
+        return reply(true, { walk: walk.enabled });
+      }
+
+      case 'walk.now': {
+        const dir = Number(msg.dir) < 0 ? -1 : 1;
+        const meters = Number(msg.meters) || (Number(msg.pixels) ? Number(msg.pixels) / pxPerMeter() : 0.8);
+        const r = await startWalk(dir, meters);
+        return reply(!!r, r || null, r ? null : 'walk not started');
+      }
+
+      case 'region.list': {
+        const proj = (v) => { const q = v.clone().project(camera); return [Math.round((q.x * 0.5 + 0.5) * window.innerWidth), Math.round((-q.y * 0.5 + 0.5) * window.innerHeight)]; };
+        return reply(true, {
+          regions: REGIONS.map((r) => { const c = regionCenter(r); return { id: r.id, bone: r.key, radius: r.r, screen: c ? proj(c) : null }; }),
+          inside: touch.inside,
+          dbg: { dragging, panel: panelOpen(), hoverInside: hoverPoint.inside, pw: [+pointerWorld.x.toFixed(2), +pointerWorld.y.toFixed(2), +pointerWorld.z.toFixed(2)], bubble: bubble.className + '|' + (bubble.textContent || '').slice(0, 12) }
+        });
+      }
+
+      case 'view.get':
+        return reply(true, { sceneYaw: vrm ? +vrm.scene.rotation.y.toFixed(3) : null, orbitYaw: +orbit.yawDeg.toFixed(2), orbitPitch: +orbit.pitchDeg.toFixed(2), zoom: +zoomScale.toFixed(2), facing: +facing.cur.toFixed(3), walking: walk.on, dir: walk.dir, dist: +walk.dist.toFixed(3), meters: walk.meters, stride: +walk.stride.toFixed(3), phase: +walk.phase.toFixed(2), pxPerMeter: +pxPerMeter().toFixed(1), fade: +walk.fade.toFixed(2), offset: +walk.offset.toFixed(3), look: [+lookSm.yaw.toFixed(2), +lookSm.pitch.toFixed(2)], legX: NORM.get('leftUpperLeg') ? +(NORM.get('leftUpperLeg').rotation.x * 180 / Math.PI).toFixed(1) : null });
+
+      case 'view.reset':
+        resetView();
+        return reply(true, { orbitYaw: 0, orbitPitch: 0, zoom: zoomScale });
+
+      case 'view.set': {
+        if (msg.yaw != null) orbit.yawDeg = Number(msg.yaw);
+        if (msg.pitch != null) orbit.pitchDeg = clamp(Number(msg.pitch), -89, 89);
+        if (msg.zoom != null) zoomScale = clamp(Number(msg.zoom), 0.35, 2.5);
+        if (msg.scene) vrm && (vrm.scene.rotation.y = baseYaw + yawSign * Number(msg.scene));
+        applyCamera();
+        return reply(true, { orbitYaw: orbit.yawDeg, orbitPitch: orbit.pitchDeg, zoom: zoomScale });
+      }
+
+      case 'touch.sim': {
+        // 调试：把指针世界坐标临时放到某个热区中心，走一遍触发链路
+        const rid = msg.region || msg.name || msg.id;
+        const r = REGIONS.find((x) => x.id === rid);
+        if (!r) return reply(false, null, 'unknown region: ' + rid);
+        const c = regionCenter(r);
+        if (!c) return reply(false, null, 'bone not found: ' + r.key);
+        pointerWorld.copy(c);
+        const ok = triggerRegion(r);
+        return reply(true, { id: r.id, triggered: ok });
+      }
+
+      case 'expression.set': {
+        const em = vrm?.expressionManager;
+        if (!em) return reply(false, null, 'no expression manager');
+        if (!em.getExpression(msg.name)) {
+          return reply(false, null, 'expression not found: ' + msg.name + '; available: ' + em.expressions.map((x) => x.expressionName).join(','));
+        }
+        em.setValue(msg.name, msg.weight ?? 1);
+        return reply(true, { name: msg.name, weight: msg.weight ?? 1 });
+      }
+
+      case 'expression.list':
+        return reply(true, { expressions: vrm?.expressionManager ? vrm.expressionManager.expressions.map((x) => x.expressionName) : [] });
+
+      case 'setting.get':
+        return reply(true, settings);
+
+      case 'setting.set': {
+        const patch = msg.settings || msg;
+        Object.assign(settings, {
+          scale: Number(patch.scale ?? settings.scale),
+          idleInterval: Number(patch.idleInterval ?? settings.idleInterval),
+          transitionMs: Number(patch.transitionMs ?? settings.transitionMs),
+          fpsLimit: Number(patch.fpsLimit ?? settings.fpsLimit),
+          alwaysOnTop: !!(patch.alwaysOnTop ?? settings.alwaysOnTop),
+          followMouse: !!(patch.followMouse ?? settings.followMouse),
+          walk: !!(patch.walk ?? settings.walk)
+        });
+        wheelScale = settings.scale;
+        applyZoom(settings.scale);
+        await window.pet.saveSettings(settings);
+        syncUi();
+        return reply(true, settings);
+      }
+
+      case 'speak':
+        return reply(false, null, 'speak 未接线：等 TTS 通道接上后启用');
+
+      default:
+        return reply(false, null, 'unknown cmd: ' + msg.cmd);
+    }
+  } catch (e) {
+    return reply(false, null, String(e && e.message || e));
+  }
+});
+
+/* ============================ 启动 ============================ */
+(async () => {
+  resize();
+  settings = { ...DEFAULT_SETTINGS, ...(await window.pet.getSettings()) };
+  wheelScale = settings.scale;
+  requestAnimationFrame(loop);
+  try {
+    const info = await loadModel();
+    console.log('MODEL READY', JSON.stringify(info));
+    startAction('greet');
+  } catch (e) {
+    console.error('MODEL FAILED', e && e.message);
+    say('模型加载失败：' + (e && e.message), 6000);
+  }
+})();
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

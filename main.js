@@ -1,0 +1,694 @@
+'use strict';
+const { app, BrowserWindow, ipcMain, screen, dialog } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const http = require('http');
+const net = require('net');
+const { WebSocketServer } = require('ws');
+
+const ROOT = __dirname;
+const LOG_PATH = path.join(ROOT, 'pet.log');
+function log(...args) {
+  const line = '[' + new Date().toISOString().slice(11, 23) + '] ' + args.map(String).join(' ') + '\n';
+  try { fs.appendFileSync(LOG_PATH, line); } catch (_) {}
+}
+process.on('uncaughtException', (e) => log('UNCAUGHT', e && e.stack || e));
+process.on('unhandledRejection', (e) => log('UNHANDLED', e && e.stack || e));
+log('boot pid=' + process.pid + ' electron=' + process.versions.electron);
+
+// 默认 userData 在本机被重定向，Chromium 会崩，必须落到项目目录
+app.setPath('userData', path.join(__dirname, 'userdata'));
+app.setPath('crashDumps', path.join(__dirname, 'userdata', 'crash'));
+app.commandLine.appendSwitch('no-sandbox');
+const configPath = path.join(ROOT, 'config.json');
+const config = Object.assign(
+  { model: '', width: 460, height: 820, scale: 1, wsPort: 8765, tcpPort: 8766, alwaysOnTop: true, startPosition: 'bottom-right' },
+  JSON.parse(fs.readFileSync(configPath, 'utf8'))
+);
+/* 插件宿主（tool.py）用环境变量指定端口：8765/8766 被用户自己开的桌宠占着时也能并存 */
+if (process.env.PET_WS_PORT) config.wsPort = Number(process.env.PET_WS_PORT) || config.wsPort;
+if (process.env.PET_TCP_PORT) config.tcpPort = Number(process.env.PET_TCP_PORT) || config.tcpPort;
+
+/* ---------------- 用户设置（settings.json，跟 config.json 分开） ---------------- */
+const SETTINGS_PATH = path.join(ROOT, 'settings.json');
+const DEFAULT_SETTINGS = {
+  scale: config.scale || 1,
+  idleInterval: 12,
+  transitionMs: 400,
+  fpsLimit: 60,
+  alwaysOnTop: config.alwaysOnTop !== false,
+  followMouse: true,
+  walk: true,
+  model: config.model,
+  modelDir: config.modelDir || '',
+  animDir: config.animDir || 'E:\\3d-animations\\bvh_stream',
+  vrmaDir: config.vrmaDir || 'E:\\3d-animations\\vrma'
+};
+function readSettings() {
+  try { return Object.assign({}, DEFAULT_SETTINGS, JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8'))); }
+  catch (_) { return { ...DEFAULT_SETTINGS }; }
+}
+function writeSettings(s) {
+  const merged = Object.assign({}, DEFAULT_SETTINGS, s);
+  try { fs.writeFileSync(SETTINGS_PATH, JSON.stringify(merged, null, 2), 'utf8'); } catch (e) { log('[settings] write failed ' + e.message); }
+  return merged;
+}
+let settings = readSettings();
+if (!fs.existsSync(SETTINGS_PATH)) writeSettings(settings);
+/* 模型路径容错：面板里手填时可能带引号/空格，去掉再判断 */
+const modelPath = () => {
+  let m = String(settings.model || config.model || '').trim();
+  m = m.replace(/^["'“”\s]+/, '').replace(/["'“”\s]+$/, '');
+  return m;
+};
+
+let win = null;
+let baseUrl = '';
+const pending = new Map();
+let reqSeq = 0;
+
+/* ---------------- 静态服务：让渲染进程能用 ES module + importmap ---------------- */
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.vrm': 'application/octet-stream',
+  '.glb': 'model/gltf-binary',
+  '.vrma': 'model/gltf-binary',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.wasm': 'application/wasm'
+};
+
+function serveFile(res, file) {
+  fs.readFile(file, (err, buf) => {
+    if (err) { res.writeHead(404); res.end('not found'); return; }
+    const ext = path.extname(file).toLowerCase();
+    const headers = { 'Content-Type': MIME[ext] || 'application/octet-stream' };
+    // HTML/JS 一律不缓存：reload 时若拿到旧 index.html 配新 pet.js，importmap 会缺条目，
+    // 页面直接白屏（表现为「切换模型后崩溃」）
+    if (['.html', '.js', '.mjs', '.css', '.json'].includes(ext)) headers['Cache-Control'] = 'no-store, must-revalidate';
+    res.writeHead(200, headers);
+    res.end(buf);
+  });
+}
+
+function animDir() {
+  let d = String(settings.animDir || '').trim().replace(/^["'“”\s]+/, '').replace(/["'“”\s]+$/, '');
+  return d || path.join(ROOT, 'anims');
+}
+
+/* 动画库目录清单：只列 *.json，顺手带上时长/帧数给面板显示 */
+function listAnims() {
+  const dir = animDir();
+  let files = [];
+  try { files = fs.readdirSync(dir).filter((f) => f.toLowerCase().endsWith('.json')); } catch (_) { return { dir, items: [] }; }
+  const items = [];
+  for (const f of files.sort()) {
+    // 转换器顺带存的 _index.json 之类跳过
+    if (f.startsWith('_')) continue;
+    try {
+      const j = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+      if (!Array.isArray(j.params) || !Array.isArray(j.values)) continue;
+      items.push({
+        id: path.basename(f, '.json'),
+        name: j.name || path.basename(f, '.json'),
+        file: f,
+        frames: j.frame_count || j.values.length,
+        duration_ms: Math.round(j.duration_ms || (j.values.length * (j.interval_ms || 33))),
+        bones: Math.round(j.params.length / 3)
+      });
+    } catch (_) { /* 坏文件跳过 */ }
+  }
+  return { dir, items };
+}
+
+/* ---------------- VRMA 动画库 ----------------
+ * .vrma 是 GLB 容器，为了在面板上显示时长/骨骼数，这里只读 JSON chunk，
+ * 不解码顶点，几十毫秒能扫完一个目录。 */
+function vrmaDir() {
+  let d = String(settings.vrmaDir || '').trim().replace(/^["'“”\s]+/, '').replace(/["'“”\s]+$/, '');
+  return d || path.join(ROOT, 'vrma');
+}
+
+function readGlb(file) {
+  const buf = fs.readFileSync(file);
+  if (buf.length < 20 || buf.readUInt32LE(0) !== 0x46546c67) throw new Error('不是 GLB');
+  let off = 12, json = null, bin = null;
+  while (off + 8 <= buf.length) {
+    const len = buf.readUInt32LE(off);
+    const type = buf.readUInt32LE(off + 4);
+    if (type === 0x4e4f534a) json = JSON.parse(buf.slice(off + 8, off + 8 + len).toString('utf8'));
+    else if (type === 0x004e4942) bin = buf.subarray(off + 8, off + 8 + len);
+    off += 8 + len + ((4 - (len % 4)) % 4);
+  }
+  if (!json) throw new Error('无 JSON chunk');
+  return { json, bin };
+}
+
+/* 取采样器时间轴的最大值；没写 min/max 的就直接读 BIN */
+function accessorMaxTime(json, bin, idx) {
+  const a = json.accessors && json.accessors[idx];
+  if (!a) return 0;
+  if (a.max && typeof a.max[0] === 'number') return a.max[0];
+  const bv = json.bufferViews && json.bufferViews[a.bufferView];
+  if (!bv || !bin) return 0;
+  const start = (bv.byteOffset || 0) + (a.byteOffset || 0);
+  const stride = bv.byteStride || 4;
+  let hi = 0;
+  for (let i = 0; i < a.count; i++) {
+    const v = bin.readFloatLE(start + i * stride);
+    if (v > hi) hi = v;
+  }
+  return hi;
+}
+
+function vrmaMeta(file) {
+  const { json, bin } = readGlb(file);
+  const ext = json.extensions && json.extensions.VRMC_vrm_animation;
+  if (!ext) return null;                       // 不是合法 VRMA，跳过
+  const anim = (json.animations || [])[0] || {};
+  let dur = 0;
+  for (const s of anim.samplers || []) {
+    const t = accessorMaxTime(json, bin, s.input);
+    if (t > dur) dur = t;
+  }
+  return {
+    duration_ms: Math.round(dur * 1000),
+    bones: Object.keys((ext.humanoid && ext.humanoid.humanBones) || {}).length,
+    expressions: Object.keys((ext.expressions && ext.expressions.preset) || {}).length
+  };
+}
+
+function listVrma() {
+  const dir = vrmaDir();
+  let files = [];
+  try { files = fs.readdirSync(dir).filter((f) => /\.vrma$/i.test(f)); } catch (_) { return { dir, items: [] }; }
+  const items = [];
+  for (const f of files.sort()) {
+    try {
+      const m = vrmaMeta(path.join(dir, f));
+      if (!m) continue;
+      items.push(Object.assign({ id: path.basename(f, '.vrma'), file: f }, m));
+    } catch (_) { /* 坏文件跳过 */ }
+  }
+  return { dir, items };
+}
+
+function startStaticServer() {
+  return new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+
+      /* 动画库：/anims/index.json 出清单，/anims/<file>.json 出帧数据 */
+      if (urlPath === '/anims' || urlPath === '/anims/' || urlPath === '/anims/index.json') {
+        const body = Buffer.from(JSON.stringify(listAnims()), 'utf8');
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        return res.end(body);
+      }
+      if (urlPath.startsWith('/anims/')) {
+        const base = animDir();
+        const rel = urlPath.slice('/anims/'.length);
+        if (rel.includes('..') || rel.includes('/') || rel.includes('\\')) { res.writeHead(403); return res.end(); }
+        return serveFile(res, path.join(base, rel));
+      }
+
+      /* VRMA：/vrma/index.json 出清单，/vrma/<file>.vrma 出二进制 */
+      if (urlPath === '/vrma' || urlPath === '/vrma/' || urlPath === '/vrma/index.json') {
+        const body = Buffer.from(JSON.stringify(listVrma()), 'utf8');
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        return res.end(body);
+      }
+      if (urlPath.startsWith('/vrma/')) {
+        const base = vrmaDir();
+        const rel = urlPath.slice('/vrma/'.length);
+        if (rel.includes('..') || rel.includes('/') || rel.includes('\\')) { res.writeHead(403); return res.end(); }
+        return serveFile(res, path.join(base, rel));
+      }
+      if (urlPath === '/' || urlPath === '/index.html') {
+        return serveFile(res, path.join(ROOT, 'renderer', 'index.html'));
+      }
+      if (urlPath.startsWith('/model/')) {
+        return serveFile(res, modelPath());
+      }
+      // 只允许访问 renderer 与 node_modules，避免任意路径读取
+      const safe = urlPath.startsWith('/node_modules/')
+        ? path.join(ROOT, urlPath)
+        : path.join(ROOT, 'renderer', urlPath.replace(/^\/+/, ''));
+      if (!safe.startsWith(ROOT)) { res.writeHead(403); res.end(); return; }
+      serveFile(res, safe);
+    });
+    server.listen(0, '127.0.0.1', () => {
+      baseUrl = 'http://127.0.0.1:' + server.address().port;
+      resolve();
+    });
+  });
+}
+
+/* ---------------- 窗口 ---------------- */
+function createWindow() {
+  const display = screen.getPrimaryDisplay().workArea;
+  const x = config.startPosition === 'bottom-right'
+    ? display.x + display.width - config.width - 24
+    : Math.round(display.x + (display.width - config.width) / 2);
+  const y = display.y + display.height - config.height;
+
+  win = new BrowserWindow({
+    width: config.width,
+    height: config.height,
+    x,
+    y,
+    transparent: true,
+    frame: false,
+    resizable: false,
+    hasShadow: false,
+    skipTaskbar: true,
+    alwaysOnTop: settings.alwaysOnTop,
+    fullscreenable: false,
+    focusable: true,
+    webPreferences: {
+      preload: path.join(ROOT, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false
+    }
+  });
+
+  win.setAlwaysOnTop(settings.alwaysOnTop, 'screen-saver');
+  win.setMenuBarVisibility(false);
+  win.setIgnoreMouseEvents(true);
+  win.loadURL(baseUrl + '/');
+
+  win.webContents.on('console-message', (_e, level, message, line, source) => {
+    log('[renderer]', message, source ? '(' + path.basename(source) + ':' + line + ')' : '');
+  });
+  win.webContents.on('render-process-gone', (_e, d) => log('[renderer gone]', d.reason));
+  win.on('closed', () => { win = null; });
+
+  startHoverPoll();
+}
+
+/* ---------------- 渲染进程 RPC ---------------- */
+function callRenderer(cmd, timeout = 15000) {
+  return new Promise((resolve) => {
+    if (!win || win.isDestroyed()) return resolve({ ok: false, error: 'renderer not ready' });
+    const id = 'r' + (++reqSeq);
+    const timer = setTimeout(() => { pending.delete(id); resolve({ ok: false, error: 'timeout' }); }, timeout);
+    pending.set(id, (msg) => { clearTimeout(timer); pending.delete(id); resolve(msg); });
+    win.webContents.send('bridge-cmd', { ...cmd, id });
+  });
+}
+
+ipcMain.on('bridge-reply', (_e, msg) => {
+  const cb = pending.get(msg.id);
+  if (cb) cb(msg);
+});
+
+/* ---------------- 光标轮询（不依赖转发事件） ---------------- */
+/* 用 forward:true 转发 mousemove 在部分 Windows 版本/组合下失效，
+ * 所以改由主进程 30Hz 读全局光标位置，交给渲染进程做像素判定。
+ * 渲染进程回 hover-hit，主进程据此切换穿透。 */
+let hoverTimer = null;
+let lastCapture = null;
+let simPoint = null;   // {x, y, until} 调试用：短时间假装光标在窗口内的某个点
+
+let lastSwitchAt = 0;
+function setCapture(capture) {
+  if (!win || win.isDestroyed()) return;
+  if (capture === lastCapture) return;
+  // 最小驻留 150ms：命中判定在模型边缘抖动时，避免窗口反复改鼠标穿透状态（会连带重绘抖动）
+  const now = Date.now();
+  if (now - lastSwitchAt < 150) return;
+  lastSwitchAt = now;
+  lastCapture = capture;
+  win.setIgnoreMouseEvents(!capture);
+  log('[capture] ' + (capture ? 'CLICKABLE' : 'pass-through'));
+}
+
+let lastPoll = null;
+let lastInside = false;
+let lastInsideLog = 0;
+
+function startHoverPoll() {
+  if (hoverTimer) clearInterval(hoverTimer);
+  hoverTimer = setInterval(() => {
+    if (!win || win.isDestroyed()) return;
+    let p, b;
+    try { p = screen.getCursorScreenPoint(); b = win.getBounds(); } catch (_) { return; }
+    if (simPoint && Date.now() < simPoint.until) {
+      win.webContents.send('hover-point', { x: simPoint.x, y: simPoint.y, inside: true });
+      return;
+    }
+    const inside = p.x >= b.x && p.x < b.x + b.width && p.y >= b.y && p.y < b.y + b.height;
+    lastPoll = { cursor: p, bounds: b, inside };
+    if (inside !== lastInside && Date.now() - lastInsideLog > 500) {
+      lastInside = inside; lastInsideLog = Date.now();
+      log('[hover] ' + (inside ? 'enter ' : 'leave ') + (p.x - b.x) + ',' + (p.y - b.y));
+    }
+    win.webContents.send('hover-point', { x: p.x - b.x, y: p.y - b.y, inside });
+  }, 33);
+}
+
+ipcMain.on('hover-hit', (_e, capture) => setCapture(!!capture));
+
+ipcMain.on('set-ignore-mouse', (_e, ignore) => {
+  if (!win) return;
+  lastCapture = !ignore;
+  win.setIgnoreMouseEvents(!!ignore);
+});
+
+ipcMain.handle('get-config', () => ({ model: modelPath(), scale: settings.scale }));
+ipcMain.handle('get-settings', () => settings);
+ipcMain.handle('save-settings', (_e, s) => {
+  settings = writeSettings(s);
+  if (win) win.setAlwaysOnTop(!!settings.alwaysOnTop, 'screen-saver');
+  return settings;
+});
+ipcMain.on('reload-app', () => { if (win) win.reload(); });
+ipcMain.on('quit-app', () => app.quit());
+
+/* ---------------- 模型库：浏览目录 → 递归扫 .vrm → 点击切换 ---------------- */
+const samePath = (a, b) => {
+  try { return path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase(); }
+  catch (_) { return false; }
+};
+
+function scanVrm(dir, depth = 0, out = []) {
+  if (depth > 3 || out.length >= 500) return out;
+  let ents = [];
+  try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return out; }
+  for (const e of ents) {
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      if (!e.name.startsWith('.') && e.name !== 'node_modules') scanVrm(full, depth + 1, out);
+    } else if (e.name.toLowerCase().endsWith('.vrm')) {
+      let size = 0;
+      try { size = fs.statSync(full).size; } catch (_) {}
+      out.push({
+        path: full,
+        name: path.basename(e.name, path.extname(e.name)),
+        dir: path.dirname(full),
+        size,
+        current: samePath(full, modelPath())
+      });
+    }
+  }
+  return out;
+}
+
+function scanResult(dir) {
+  const items = scanVrm(dir).sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'));
+  return { ok: true, dir, current: modelPath(), items };
+}
+
+function defaultModelDir() {
+  const saved = String(settings.modelDir || '').trim().replace(/^["'“”\s]+/, '').replace(/["'“”\s]+$/, '');
+  if (saved && fs.existsSync(saved)) return saved;
+  const cur = modelPath();
+  if (cur && fs.existsSync(cur)) return path.dirname(cur);
+  const home = app.getPath('home');
+  for (const guess of [path.join(home, 'Downloads'), path.join(home, 'Pictures')]) {
+    if (fs.existsSync(guess)) return guess;
+  }
+  return home;
+}
+
+ipcMain.handle('model-lib-scan', (_e, dir) => {
+  const d = String(dir || '').trim() || defaultModelDir();
+  if (!d || !fs.existsSync(d)) return { ok: false, error: '目录不存在', dir: d, items: [] };
+  settings.modelDir = d;
+  writeSettings(settings);
+  return scanResult(d);
+});
+
+ipcMain.handle('model-lib-pick', async () => {
+  const r = await dialog.showOpenDialog(win, {
+    title: '选择模型文件夹',
+    defaultPath: defaultModelDir(),
+    properties: ['openDirectory']
+  });
+  if (r.canceled || !r.filePaths || !r.filePaths[0]) return { ok: false, canceled: true };
+  const d = r.filePaths[0];
+  settings.modelDir = d;
+  writeSettings(settings);
+  log('[model-lib] dir =', d);
+  return scanResult(d);
+});
+
+ipcMain.handle('model-set', (_e, p) => {
+  const f = String(p || '').trim();
+  if (!f) return { ok: false, error: '路径为空' };
+  if (!f.toLowerCase().endsWith('.vrm')) return { ok: false, error: '不是 .vrm 文件' };
+  if (!fs.existsSync(f)) return { ok: false, error: '文件不存在' };
+  settings.model = f;
+  writeSettings(settings);
+  log('[model] switch ->', f);
+  return { ok: true, model: f };
+});
+
+/* ---------------- 动画库目录选择 ----------------
+ * kind: 'bvh' → settings.animDir（帧数据 json），'vrma' → settings.vrmaDir（.vrma）
+ * 选完立刻把新目录的清单返回去，渲染进程不用再请求一次。 */
+function animDirKey(kind) {
+  return kind === 'vrma' ? 'vrmaDir' : 'animDir';
+}
+
+function animDirNow(kind) {
+  return kind === 'vrma' ? vrmaDir() : animDir();
+}
+
+ipcMain.handle('anim-lib-pick', async (_e, kind) => {
+  const k = kind === 'vrma' ? 'vrma' : 'bvh';
+  let start = animDirNow(k);
+  if (!start || !fs.existsSync(start)) start = app.getPath('home');
+  const r = await dialog.showOpenDialog(win, {
+    title: k === 'vrma' ? '选择 VRMA 动画文件夹（.vrma）' : '选择 BVH 帧数据文件夹（.json）',
+    defaultPath: start,
+    properties: ['openDirectory']
+  });
+  if (r.canceled || !r.filePaths || !r.filePaths[0]) return { ok: false, canceled: true };
+  const d = r.filePaths[0];
+  settings[animDirKey(k)] = d;
+  writeSettings(settings);
+  log('[anim-lib]', k, 'dir =', d);
+  return Object.assign({ ok: true, kind: k, items: [] }, k === 'vrma' ? listVrma() : listAnims());
+});
+
+ipcMain.on('drag-window', (_e, { dx, dy }) => {
+  if (!win) return;
+  const [x, y] = win.getPosition();
+  win.setPosition(x + Math.round(dx), y + Math.round(dy));
+});
+
+/* ---------------- 桌面漫步：主进程只做执行器 ----------------
+ * 位移由渲染进程按「世界距离 × 每米像素」算好，这里只写绝对坐标。
+ * 不用 setInterval 自己走，避免和动画时钟脱节（那正是脚步打滑的根因）。
+ */
+let walkSession = null;
+
+function walkBegin(dir, meters) {
+  if (!win || win.isDestroyed()) return { ok: false, error: 'no window' };
+  const b = win.getBounds();
+  const area = screen.getDisplayMatching(b).workArea;
+  walkSession = { dir: Number(dir) < 0 ? -1 : 1, meters: Math.max(0.05, Number(meters) || 0.6) };
+  return {
+    ok: true,
+    startX: b.x,
+    y: b.y,
+    minX: area.x,
+    maxX: area.x + area.width - b.width,
+    meters: walkSession.meters
+  };
+}
+
+ipcMain.handle('walk-begin', (_e, o) => walkBegin(o && o.dir, o && o.meters));
+let lastMoveAt = 0;
+ipcMain.on('walk-move', (_e, x) => {
+  if (!win || win.isDestroyed() || !walkSession) return;
+  // 限到 ~30Hz：透明窗口每秒 60 次 SetWindowPos 会让 DWM 合成落后，出现旧位置残影
+  const now = Date.now();
+  if (now - lastMoveAt < 30) return;
+  lastMoveAt = now;
+  const [cx, cy] = win.getPosition();
+  const nx = Math.round(Number(x));
+  if (!Number.isFinite(nx) || nx === cx) return;
+  win.setPosition(nx, cy);
+});
+ipcMain.handle('walk-stop', () => { walkSession = null; return { ok: true }; });
+ipcMain.handle('window-bounds', () => {
+  if (!win || win.isDestroyed()) return null;
+  const b = win.getBounds();
+  const area = screen.getDisplayMatching(b).workArea;
+  return { bounds: b, workArea: area };
+});
+
+/* ---------------- 桥：WebSocket + 裸 TCP（JSON-lines） ---------------- */
+async function handle(cmd) {
+  const name = cmd.cmd || cmd.type;
+  const id = cmd.id != null ? cmd.id : null;
+  const wrap = (ok, result, error) => ({ id, ok, ...(ok ? { result } : { error }) });
+
+  switch (name) {
+    case 'ping':
+      return wrap(true, { pong: true, t: Date.now() });
+    case 'sys.info': {
+      const info = await callRenderer({ cmd: 'sys.info' });
+      return wrap(info.ok, info.result || { model: path.basename(config.model), engine: 'three.js' }, info.error);
+    }
+    case 'bone.list':
+    case 'state.get':
+    case 'trace.start':
+    case 'trace.get':
+    case 'start_stream':
+    case 'append_frames':
+    case 'stop_stream':
+    case 'expression.set':
+    case 'expression.list':
+    case 'speak':
+    case 'say':
+    case 'action.play':
+    case 'action.list':
+    case 'setting.get':
+    case 'setting.set':
+    case 'hit.probe':
+    case 'life.enable':
+    case 'walk.enable':
+    case 'walk.now':
+    case 'region.list':
+    case 'view.get':
+    case 'view.reset':
+    case 'view.set':
+    case 'touch.sim':
+    case 'bone.sample':
+    case 'anim.list':
+    case 'anim.play':
+    case 'anim.stop': {
+      const r = await callRenderer(cmd);
+      return wrap(r.ok, r.result, r.error);
+    }
+    case 'sys.shutdown':
+      setTimeout(() => app.quit(), 100);
+      return wrap(true, { bye: true });
+    case 'hover.state':
+      return wrap(true, { lastPoll, capture: lastCapture });
+    case 'window.bounds': {
+      if (!win || win.isDestroyed()) return wrap(false, null, 'no window');
+      const b = win.getBounds();
+      const area = screen.getDisplayMatching(b).workArea;
+      return wrap(true, { bounds: b, workArea: area });
+    }
+    case 'capture.force': {
+      const on = cmd.on !== false;
+      lastCapture = null;
+      setCapture(on);
+      return wrap(true, { capture: lastCapture });
+    }
+    case 'hover.inject': {
+      if (win) win.webContents.send('hover-point', { x: Number(cmd.x), y: Number(cmd.y), inside: true });
+      return wrap(true, { injected: true });
+    }
+    case 'hover.sim': {
+      // 调试：让光标轮询在 ms 毫秒内假装停在窗口坐标 (x,y)，用于端到端验证命中链路
+      const ms = Math.max(200, Number(cmd.ms || 1500));
+      simPoint = { x: Number(cmd.x), y: Number(cmd.y), until: Date.now() + ms };
+      return wrap(true, { sim: simPoint });
+    }
+    default:
+      return wrap(false, null, 'unknown cmd: ' + name);
+  }
+}
+
+function attachSocket(socket, send) {
+  let buf = '';
+  socket.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line) continue;
+      let cmd;
+      try { cmd = JSON.parse(line); } catch (e) { send({ ok: false, error: 'bad json' }); continue; }
+      handle(cmd).then((r) => send(r)).catch((e) => send({ id: cmd.id, ok: false, error: String(e) }));
+    }
+  });
+}
+
+function startBridge() {
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: config.wsPort });
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      let cmd;
+      try { cmd = JSON.parse(raw.toString('utf8')); } catch (e) { return ws.send(JSON.stringify({ ok: false, error: 'bad json' })); }
+      handle(cmd).then((r) => ws.send(JSON.stringify(r))).catch((e) => ws.send(JSON.stringify({ id: cmd.id, ok: false, error: String(e) })));
+    });
+  });
+  wss.on('error', (e) => log('[ws]', e.message));
+
+  const tcp = net.createServer((socket) => {
+    attachSocket(socket, (obj) => { try { socket.write(JSON.stringify(obj) + '\n'); } catch (_) {} });
+  });
+  tcp.on('error', (e) => log('[tcp]', e.message));
+  tcp.listen(config.tcpPort, '127.0.0.1');
+
+  log('[bridge] ws://127.0.0.1:' + config.wsPort + '  tcp://127.0.0.1:' + config.tcpPort);
+}
+
+/* ---------------- 启动 ---------------- */
+
+
+app.whenReady().then(async () => {
+  await startStaticServer();
+    createWindow();
+  startBridge();
+
+  if (process.env.PET_SELFTEST === '1') {
+    setTimeout(runSelfTest, 9000);
+  }
+});
+
+async function runSelfTest() {
+  const t = (cmd, extra) => handle(Object.assign({ id: 'st', cmd }, extra));
+  const out = [];
+  out.push(['sys.info', await t('sys.info')]);
+  out.push(['bone.list', (await t('bone.list', { limit: 5 }))]);
+  out.push(['expression.list', (await t('expression.list'))]);
+
+  const params = ['head.rotation.y', 'head.rotation.z', 'morph:happy'];
+  const values = [];
+  for (let i = 0; i <= 20; i++) {
+    const a = Math.sin((i / 20) * Math.PI * 2);
+    values.push([a * 20, a * 5, Math.abs(a) * 0.5]);
+  }
+  out.push(['start_stream', await t('start_stream', { stream_data: { interval: 40, params, values, repeat: true, fade_ms: 150 } })]);
+  await new Promise((r) => setTimeout(r, 1200));
+  out.push(['state.get', await t('state.get')]);
+  out.push(['stop_stream', await t('stop_stream')]);
+
+  for (const [name, r] of out) log('[selftest] ' + name + ' -> ' + JSON.stringify(r).slice(0, 600));
+  log('[selftest] done');
+  setTimeout(() => app.quit(), 500);
+}
+
+app.on('window-all-closed', () => app.quit());
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
