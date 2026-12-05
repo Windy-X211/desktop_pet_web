@@ -707,6 +707,30 @@ ipcMain.handle('zorder', (_e, m) => {
   return zorderPushBelow(target);
 });
 
+/* ---------------- 窗口形状（SetWindowRgn） ----------------
+ * 躲窗口后面时把窗口裁成「露出来那一条」：
+ *   形状外的部分不绘制（被窗口挡住的部分真的没了），也不接收鼠标（点击落到下面那个窗口上）；
+ *   形状内的部分照常响应，所以露出来的头/手还能点、还能拖。
+ * 不传 rects 或传空 = 恢复整窗。 */
+ipcMain.handle('shape', (_e, m) => {
+  if (!win || win.isDestroyed()) return { ok: false, error: 'no window' };
+  try {
+    const b = win.getBounds();
+    let rects = m && Array.isArray(m.rects) ? m.rects : [];
+    rects = rects
+      .map((r) => ({
+        x: Math.round(Number(r.x) || 0),
+        y: Math.round(Number(r.y) || 0),
+        width: Math.round(Number(r.width) || 0),
+        height: Math.round(Number(r.height) || 0)
+      }))
+      .filter((r) => r.width > 0 && r.height > 0);
+    if (!rects.length) rects = [{ x: 0, y: 0, width: b.width, height: b.height }];
+    win.setShape(rects);
+    return { ok: true, rects };
+  } catch (e) { return { ok: false, error: e.message }; }
+});
+
 /* 吸附定位：把窗口缓动到目标坐标（对应原版 snapSmoothingTime = 0.12s） */
 let seatTimer = null;
 ipcMain.handle('seat-move', (_e, o) => {

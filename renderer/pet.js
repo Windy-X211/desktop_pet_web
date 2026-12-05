@@ -1402,6 +1402,72 @@ function syncPeekToTarget() {
   if (Math.abs(ax - peek.anchorX) > 0.5) { peek.anchorX = ax; applyPeekPosition(0); }
 }
 
+/* 把窗口裁成「露在目标窗口外面那一条」（SetWindowRgn）：
+ *   形状外的部分不绘制（身体真的被那个窗口挡住，不靠层叠碰运气），
+ *   也不收鼠标 —— 点击落到下面的目标窗口上，不会隔着被挡的身子误触；
+ *   形状内的头/手照常命中，所以露出来的部分还能点、还能拖。
+ * 只在窗口边缘藏身时用；屏幕边缘是显示器真裁切，不需要。 */
+function peekShape(force) {
+  if (!window.pet || typeof window.pet.shape !== 'function') return;
+  const reset = (why) => {
+    if (!peek.shapeOn) { peek.shapeKey = ''; return; }
+    peek.shapeOn = false;
+    peek.shapeKey = '';
+    try { window.pet.shape(); } catch (_) {}
+    console.log('[peek] shape reset' + (why ? ' (' + why + ')' : ''));
+  };
+  if (!peek.on || peek.screen || peek.hwnd == null) return reset('');
+  const b = peekBounds();
+  const r = seat.rects.find((x) => x.id === peek.hwnd);
+  if (!b || !r) return reset('no-rect');
+  const W = Math.round(window.innerWidth), H = Math.round(window.innerHeight);
+  const slack = 8;                                        // 边线留 8px：手指扣边的那点厚度别被裁掉
+  const L = Math.round(r.x - b.x), R = Math.round(r.x + r.w - b.x);
+  const T = Math.round(r.y - b.y), B = Math.round(r.y + r.h - b.y);
+  const rects = [];
+  const lw = Math.min(L + slack, W);
+  if (lw > 0) rects.push({ x: 0, y: 0, width: lw, height: H });
+  const rx = Math.max(0, R - slack);
+  if (rx < W) rects.push({ x: rx, y: 0, width: W - rx, height: H });
+  if (T > 0) rects.push({ x: 0, y: 0, width: W, height: Math.min(T, H) });
+  if (B < H) { const y = Math.max(0, B); rects.push({ x: 0, y, width: W, height: H - y }); }
+  const key = rects.map((q) => q.x + ',' + q.y + ',' + q.width + ',' + q.height).join('|') + '@' + W + 'x' + H;
+  if (!force && key === (peek.shapeKey || '')) return;
+  // 目标窗口没压到我们身上 = 全窗，等于不用裁
+  if (!rects.length) return reset('free');
+  peek.shapeKey = key;
+  peek.shapeOn = true;
+  try {
+    window.pet.shape({ rects });
+    console.log('[peek] shape ' + key);
+  } catch (_) {}
+}
+
+/* 藏身时的几何命中：露出来的头/手给一个圆形热区，不靠像素读回。
+ * 被目标窗口盖住的那一侧返回 false —— 那里的点击本来就该交给下面那个窗口。 */
+function peekHitAt(x, y) {
+  if (!peek.on || peek.stage === 'in' || !peek.positioned) return false;
+  const ppm = pxPerMeterNow() || 260;
+  const rh = Math.max(46, 0.22 * ppm);
+  const rw = Math.max(30, 0.13 * ppm);
+  const near = (bone, r) => {
+    const p = boneScreen(bone);
+    if (!p) return false;
+    const dx = x - p.x, dy = y - p.y;
+    return dx * dx + dy * dy <= r * r;
+  };
+  if (!(near('head', rh) || near('leftHand', rw) || near('rightHand', rw))) return false;
+  if (!peek.screen && peek.hwnd != null) {
+    const b = peekBounds();
+    const r = seat.rects.find((q) => q.id === peek.hwnd);
+    if (b && r) {
+      const sx = b.x + x, sy = b.y + y;
+      if (sx >= r.x && sx <= r.x + r.w && sy >= r.y && sy <= r.y + r.h) return false;
+    }
+  }
+  return true;
+}
+
 /* 定位：按阶段换锚点 ——
  *   in  ：按髋，整个人退到边外（这时什么都看不见，才叫「先躲进去」）
  *   grip：按头，头心落到边线内侧一点点，身子还在边外 —— 伸手抓边发生在这里
@@ -1600,6 +1666,9 @@ function peekStart(anchor) {
   peek.positioned = false;
   peek.missAt = 0;
   peek.zAt = 0;
+  peek.shapeAt = 0;
+  peek.shapeKey = '';
+  peek.shapeOn = false;
   peek.checked = false;
   peek.half = bodyHalfPx();                 // 半身宽必须在正面站姿下量，侧身之后量不准
   peek.yaw = 0;                             // 身体与屏幕平行，不侧身
@@ -1623,6 +1692,7 @@ function peekStop(reason) {
   }
   peek.zAt = 0;
   peek.on = false;
+  peekShape(true);   // 先关形状再出来，否则人会被裁在边外看不见
   peek.w = 0;
   peek.gripW = 0;
   peek.headW = 0;
@@ -1700,6 +1770,11 @@ function updatePeek(dt, now) {
     if (!peek.screen && peek.hwnd != null && peek.gripW > 0.4 && now - (peek.zAt || 0) > 600) {
       peek.zAt = now;
       try { window.pet.zorder({ below: peek.hwnd }); } catch (_) {}
+    }
+    // 窗口形状跟着走：人一挪，露出来的那一条就变，120ms 内放过
+    if (!peek.screen && peek.hwnd != null && now - (peek.shapeAt || 0) > 120) {
+      peek.shapeAt = now;
+      peekShape();
     }
 
     // 三段姿态权重：先伸手（gripW）→ 再探头（headW）→ 探出身（outW）
@@ -2661,8 +2736,12 @@ function loop(now) {
     }
     const hit = hovering;
     if (res) res({ alpha, hit });
-    document.body.style.cursor = hit ? 'grab' : 'default';
-    const capture = hit || panelOpen();
+    // 藏身时被别的窗口盖住：像素探测偶尔读不到（窗口被遮挡时合成暂停），
+    // 露出来的头/手就点不着。这里用骨骼屏幕位置兜一层，几何判定不吃遮挡影响。
+    const peekHit = peek.on ? peekHitAt(x, y) : false;
+    const clickable = hit || peekHit;
+    document.body.style.cursor = clickable ? 'grab' : 'default';
+    const capture = clickable || panelOpen();
     if (capture !== lastCaptureSent) {
       lastCaptureSent = capture;
       window.pet.reportHit(capture);
