@@ -824,6 +824,10 @@ const seat = {
   readyAt: 0,
   warnAt: 0,
   hintAt: 0,
+  hwnd: null,
+  rel: { dx: 0 },
+  lastRect: null,
+  miss: 0,
   debug: null,
   sitAt: 0
 };
@@ -989,6 +993,11 @@ function seatSnap(cand) {
   seat.lying = false;
   seat.target = cand.target;
   seat.edge = { x: cand.edgeX, y: cand.edgeY };
+  /* 记住坐的是哪个窗口（hwnd）以及坐点在窗口内的相对位置，窗口挪动时跟着走 */
+  seat.hwnd = cand.target.id != null ? cand.target.id : null;
+  seat.rel = { dx: cand.edgeX - (Number(cand.target.x) || 0) };
+  seat.lastRect = { x: cand.target.x, y: cand.target.y, w: cand.target.w, h: cand.target.h };
+  seat.miss = 0;
   seat.poseIdx = Math.floor(Math.random() * SIT_POSES.length);
   seat.w = 0;
   seat.sitAt = performance.now();
@@ -1046,7 +1055,8 @@ function updateSeat(dt, now) {
   if (!on) return;
 
   if (now >= seat.nextScanAt) {
-    seat.nextScanAt = now + (dragging ? 66 : 125);
+    // 坐着的时候要跟着窗口走，扫描频率提到 ~14Hz；拖拽 15Hz；平时 8Hz
+    seat.nextScanAt = now + (seat.mode ? 70 : dragging ? 66 : 125);
     refreshSeatGeom();
   }
   // 一条矩形都拿不到，八成是枚举器没起来（脚本编码坏了会直接退出）
@@ -1057,10 +1067,26 @@ function updateSeat(dt, now) {
 
   if (seat.mode) {
     if (!seat.positioned && seat.w > 0.85) { seat.positioned = true; applySeatPosition(200); }
-    // 目标窗口被关掉/挪走 → 自己站起来，别悬在半空
-    if (seat.mode === 'window' && seat.rects.length) {
-      const still = seat.rects.some((r) => Math.abs(r.y - seat.target.y) <= 8 && Math.abs(r.x - seat.target.x) <= 24 && Math.abs(r.w - seat.target.w) <= 24);
-      if (!still) seatStand('target-moved');
+    // 跟着坐的那扇窗口走：它被拖动/改大小/换显示器时，我们只更新吸附点再重新落位
+    if (seat.mode === 'window') {
+      const r = seat.hwnd != null ? seat.rects.find((x) => x.id === seat.hwnd) : null;
+      if (!r) {
+        if (seat.rects.length && ++seat.miss >= 3) seatStand('target-gone');   // 连丢 3 帧才算没了，防止枚举抖动
+      } else {
+        seat.miss = 0;
+        const moved = !seat.lastRect || Math.abs(r.x - seat.lastRect.x) > 1 ||
+          Math.abs(r.y - seat.lastRect.y) > 1 || Math.abs(r.w - seat.lastRect.w) > 1;
+        if (moved) {
+          seat.lastRect = { x: r.x, y: r.y, w: r.w, h: r.h };
+          seat.target = r;
+          seat.rel.dx = clamp(seat.rel.dx, 48, Math.max(48, r.w - 48));   // 窗口变窄时坐点别跑出边界
+          seat.edge = { x: clamp(r.x + seat.rel.dx, r.x + 48, r.x + r.w - 48), y: r.y };
+          applySeatPosition(80);
+        }
+      }
+    } else if (seat.mode === 'taskbar' && seat.area) {
+      const barY = seat.area.y + seat.area.height;
+      if (Math.abs(barY - seat.edge.y) > 1) { seat.edge.y = barY; applySeatPosition(80); }
     }
     if (settings.lieWhileSit && !seat.lying && (seat.mode === 'window' || seat.mode === 'taskbar') &&
         performance.now() - seat.sitAt > SEAT.lieAfterMs) {
@@ -3041,6 +3067,7 @@ window.pet.onCommand(async (msg) => {
       case 'seat.state':
         return reply(true, {
           mode: seat.mode, lying: seat.lying, pose: seat.poseIdx, w: +seat.w.toFixed(2),
+          hwnd: seat.hwnd, rel: seat.rel,
           bounds: seat.bounds, area: seat.area, rects: seat.rects.length,
           candidate: seat.candidate ? { mode: seat.candidate.mode, dist: seat.candidate.dist } : null,
           debug: seat.debug

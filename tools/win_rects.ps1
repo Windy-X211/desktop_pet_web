@@ -73,7 +73,7 @@ public static class PetWinScan
             if (w < 80 || hh < 60) return true;
             if (!first) sb.Append(',');
             first = false;
-            sb.Append("{\"x\":").Append(r.Left).Append(",\"y\":").Append(r.Top)
+            sb.Append("{\"id\":").Append((long)h).Append(",\"x\":").Append(r.Left).Append(",\"y\":").Append(r.Top)
               .Append(",\"w\":").Append(w).Append(",\"h\":").Append(hh).Append('}');
             return true;
         }, IntPtr.Zero);

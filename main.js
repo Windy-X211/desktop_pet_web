@@ -560,7 +560,7 @@ function startRectScan() {
   if (!fs.existsSync(script)) { log('[rects] script missing'); return; }
   try {
     rectProc = spawn('powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-IntervalMs', '110', '-ExcludePid', String(process.pid)],
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-IntervalMs', '80', '-ExcludePid', String(process.pid)],
       { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (e) {
     log('[rects] spawn failed ' + e.message);
