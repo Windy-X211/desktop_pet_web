@@ -1483,6 +1483,7 @@ function peekShape() {
           return;
         }
         if (!res.bounds || !peek.on || peek.screen !== false) return;
+        peek.cutOk = true;
         peek.edgeLocal = peek.anchorX - res.bounds.x;
         // 记下「窗口相对目标窗口边缘」的固定位移：之后跟随只按这个位移整体平移，
         // 裁剪区（窗口内局部坐标）就不会再和真实边线错开
@@ -1543,10 +1544,12 @@ function applyPeekPosition(ms) {
   const ty = peek.cmdY != null ? peek.cmdY : b.y;
   const ppm = pxPerMeterNow() || 260;
   let anchorPx;
-  if (peek.stage === 'in') {
+  if (peek.stage === 'in' || peek.screen === false) {
+    // 窗口边缘：先把人整个停在边线外侧（髋在边外 34cm），
+    // 之后由 peekWorldShift 在世界坐标里把人「推」进去 —— 裁剪在她开始往里挪之前就上好
     const hp = boneScreen('hips');
     if (!hp) return;
-    anchorPx = hp.x - inward * 0.34 * ppm;      // 髋退到边外 34cm
+    anchorPx = hp.x - inward * 0.34 * ppm;
   } else {
     const hd = boneScreen('head');
     if (!hd) return;
@@ -1596,12 +1599,16 @@ function peekWorldShift() {
   if (peek.screen !== false) return;
   if (peek.edgeLocal == null) return;
   if (!peek.lockAt || performance.now() < peek.lockAt) return;
+  // 裁剪没落地之前，一步都不许往里挪 —— 否则会先有一瞬间「整只人压在窗口上」
+  if (!peek.cutOk) return;
   const hd = boneScreen('head');
   if (!hd) return;
   const ppm = pxPerMeterNow() || 260;
   const want = peek.edgeLocal + peekInward() * peekHeadInsetM() * ppm;
   const errM = (want - hd.x) / ppm;
-  peek.shift = Math.max(-0.75, Math.min(0.75, (peek.shift || 0) + errM * 0.32));
+  // 限速：一次最多走 5mm（≈0.3 m/s），否则 0.2 米的位移两帧就冲完了，看着像瞬移
+  const step = Math.max(-0.005, Math.min(0.005, errM * 0.32));
+  peek.shift = Math.max(-0.75, Math.min(0.75, (peek.shift || 0) + step));
 }
 
 /* ---- 抓边的手：直接把两只手 IK 到边线上 ----
@@ -1767,6 +1774,7 @@ function peekStart(anchor) {
   peek.edgeLocal = null;                    // 边线在窗口里的 x（来自裁剪时那份 bounds）
   peek.offX = null;                         // 窗口相对目标边线的固定位移（裁剪那一刻定下）
   peek.offY = null;
+  peek.cutOk = false;                       // 裁剪真的设上了才允许模型往里挪
   peek.lockAt = 0;
   peek.shapeKey = '';
   peek.shapeOn = false;
@@ -1887,15 +1895,15 @@ function updatePeek(dt, now) {
       const r = seat.rects.find((x) => x.id === peek.hwnd);
       const sizeKey = r ? Math.round(r.w) + 'x' + Math.round(r.h) : '';
       if (!peek.shapeOn) {
-        // 只在「还没排上」时排一次：否则每帧都往后推 380ms，永远等不到
+        // 只在「还没排上」时排一次：否则每帧都往后推，永远等不到
         if (!peek.shapeDirty) {
           peek.shapeDirty = true;
-          peek.shapeReadyAt = now + 380;
+          peek.shapeReadyAt = now + 40;      // 不等姿态缓动：裁剪要在「人还在边线外」时就上
         }
       } else if (sizeKey && sizeKey !== peek.shapeSize) {
         peek.shapeSize = sizeKey;           // 记「已经看到了哪个尺寸」，别每帧重排计时器
         peek.shapeDirty = true;
-        peek.shapeReadyAt = now + 380;
+        peek.shapeReadyAt = now + 40;
       }
       // 伺服还在拉扯（每 33ms 可能挪 1~2px）时不要量，量了就是量在中间态
       const quiet = now - (peek.servoAt || 0) > 200;
