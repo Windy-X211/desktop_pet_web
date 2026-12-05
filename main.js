@@ -674,6 +674,8 @@ function hwndOf(w) {
 
 function zorderPushBelow(target) {
   if (!win || win.isDestroyed() || !target) return { ok: false, error: 'no window' };
+  // 目标窗口已经没了（关掉/枚举断了）就别再推：SetWindowPos 会一直回 1400
+  if (!(rectCache.wins || []).some((w) => w.id === target)) return { ok: false, error: 'gone' };
   if (zorderExeReady === null) zorderExeReady = ensureZorderExe();
   if (!zorderExeReady) return { ok: false, error: 'no exe' };
   const self = hwndOf(win);
@@ -682,10 +684,14 @@ function zorderPushBelow(target) {
     const r = require('child_process').spawnSync(zorderExeReady, [String(self), String(target)],
       { windowsHide: true, encoding: 'utf8', timeout: 2000 });
     zorderTarget = target;
-    if (r.status !== 0) log('[zorder] SetWindowPos 失败 code=' + r.status);
+    if (r.status !== 0 && r.status !== lastZorderErr) {
+      lastZorderErr = r.status;
+      log('[zorder] SetWindowPos 失败 code=' + r.status);
+    }
     return { ok: r.status === 0, code: r.status, self, target };
   } catch (e) { return { ok: false, error: e.message }; }
 }
+let lastZorderErr = null;
 
 ipcMain.handle('zorder', (_e, m) => {
   if (!win || win.isDestroyed()) return { ok: false, error: 'no window' };

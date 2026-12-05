@@ -1298,6 +1298,8 @@ if (typeof window.pet?.onWinRects === 'function') {
     seat.rects = r.wins;
     seat.geomAt = performance.now();
     syncSeatToTarget();
+    // 藏身在窗口边缘时，窗口一动就要立刻跟（推送 30ms 一拍，比轮询快得多）
+    syncPeekToTarget();
     if (seat.mode === 'taskbar' && seat.area) {
       const barY = seat.area.y + seat.area.height;
       if (Math.abs(barY - seat.edge.y) > 0.5) { seat.edge.y = barY; applySeatPosition(0); }
@@ -1389,7 +1391,13 @@ function findPeekAnchor() {
 function syncPeekToTarget() {
   if (!peek.on || peek.screen || peek.hwnd == null) return;
   const r = seat.rects.find((x) => x.id === peek.hwnd);
-  if (!r) return;
+  if (!r) {
+    // 目标窗口关掉了/枚举器断了：别拿着死 hwnd 一直推 z-order（SetWindowPos 会回 1400）
+    if (!peek.missAt) peek.missAt = performance.now();
+    else if (performance.now() - peek.missAt > 2000) peekStop('target-gone');
+    return;
+  }
+  peek.missAt = 0;
   const ax = peek.side > 0 ? r.x + r.w : r.x;
   if (Math.abs(ax - peek.anchorX) > 0.5) { peek.anchorX = ax; applyPeekPosition(0); }
 }
@@ -1427,7 +1435,7 @@ function applyPeekPosition(ms) {
 function peekServo(now) {
   if (peek.stage === 'in' || !peek.positioned) return;
   if (now < (peek.adjAt || 0)) return;
-  peek.adjAt = now + 50;
+  peek.adjAt = now + 33;
   const b = peekBounds();
   const hd = boneScreen('head');
   if (!b || !hd) return;
@@ -1590,6 +1598,8 @@ function peekStart(anchor) {
   peek.badCount = 0;
   peek.cmdX = null;
   peek.positioned = false;
+  peek.missAt = 0;
+  peek.zAt = 0;
   peek.checked = false;
   peek.half = bodyHalfPx();                 // 半身宽必须在正面站姿下量，侧身之后量不准
   peek.yaw = 0;                             // 身体与屏幕平行，不侧身
