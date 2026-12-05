@@ -1067,6 +1067,80 @@ const SIT_POSES = [
   { legs: [[-80, 62, -6], [-74, 78, -6]], spine: 4, armSwing: 6, head: [0, 8, 4], raise: 0 }      // 侧身撑边
 ];
 
+/* ============================ 坐/躺时播动作库里的真片子 ============================
+ * 以前坐窗口只有 SIT_POSES 这四组死角度（加一层加法权重），人也像块板。
+ * 现在坐上去直接播动作库（bvh_src）里的 srcquat 片段：走的是和动作面板同一条
+ * 流式覆盖通道（state.stream → applyStreamOverrides，写在 raw 骨骼上），
+ * 所以腿部/手臂/呼吸/晃腿全都是片子给的，代码里不再维护角度。
+ *
+ * 分工：
+ *   - 坐着（window / taskbar）→ sit 那三套
+ *   - 坐久了躺下（settings.lieWhileSit）→ lie 那两套
+ *   - 屏幕边缘挂（edgeL/edgeR）→ 仍旧用 seatPose() 的死角度（要有一只手指着边） */
+const SEAT_CLIPS = {
+  sit: ['sit_edge_swing_normal', 'sit_knees_hug_normal', 'sit_lean_back_normal'],
+  lie: ['lie_sprawl_normal', 'lie_prop_head_normal']
+};
+
+const seatClip = {
+  name: null,     // 当前该用的片子（乐观占位，载入中就已经生效，防止和死角度来回打）
+  playing: null,  // 真正在流式通道里播的（载入失败时回退到它）
+  kind: null,     // 'sit' | 'lie'
+  token: 0
+};
+
+/* 起一套：先乐观占位（防止异步载入那几百毫秒里死角度和片子来回打），载入失败再退回 */
+async function seatClipStart(kind) {
+  const list = SEAT_CLIPS[kind] || [];
+  if (!list.length) return false;
+  const name = list[Math.floor(Math.random() * list.length)];
+  const tok = ++seatClip.token;
+  const prev = state.stream;
+  seatClip.name = name;
+  seatClip.kind = kind;
+  let data;
+  try {
+    data = await fetchAnimData(name);
+  } catch (e) {
+    if (tok === seatClip.token) { seatClip.name = seatClip.playing; seatClip.kind = kind; }
+    console.warn('[seat] clip 载入失败，回退 SIT_POSES 死角度：' + name, e);
+    return false;
+  }
+  if (tok !== seatClip.token || !seat.mode) return false;   // 载入期间站起来了，作废
+  if (prev && prev === state.stream) {
+    /* 坐 → 躺换片子：先把旧片子按权重淡出（硬切会从躺姿弹回静息再起新姿） */
+    streamFade.w = 1;
+    streamFade.dur = 0.3;
+    await new Promise((r) => setTimeout(r, 330));
+    if (tok !== seatClip.token || !seat.mode) return false;
+    clearStreamNow();
+  }
+  state.stream = newStream({
+    stream_data: {
+      format: data.format || 'quat',
+      params: data.params,
+      values: data.values,
+      interval: data.interval_ms || (1000 / (data.fps || 30)),
+      repeat: true,          // 坐着就一直循环
+      fade_ms: 260           // 从静息缓进来，别硬切
+    }
+  });
+  resetStreamFade();
+  seatClip.playing = name;
+  applySeatPosition(200);    // 片子的髋位和静息不同，落位后重新锚一次
+  console.log('[seat] clip ' + name);
+  return true;
+}
+
+/* 收一套：交给 streamFade 权重退场（别硬 stop，硬 stop 会弹回绑定姿势） */
+function seatClipStop() {
+  seatClip.token++;
+  seatClip.name = null;
+  seatClip.playing = null;
+  seatClip.kind = null;
+  if (state.stream) { streamFade.w = 1; streamFade.dur = 0.45; }
+}
+
 let seatGeomBusy = false;
 async function refreshSeatGeom() {
   if (seatGeomBusy || typeof window.pet?.winRects !== 'function') return;
@@ -1150,6 +1224,11 @@ function findSeatCandidate(band) {
 }
 
 function seatPose() {
+  /* 坐着/躺着且片子已经接上：姿态全由流式覆盖层负责，这里只留空层，
+     不然加法层会和片子抢同一批骨骼（片子写在 raw，加法层写在 normalized） */
+  if (seatClip.name && (seat.mode === 'window' || seat.mode === 'taskbar')) {
+    return { bones: [], armSwing: 0, armRaise: { left: 0, right: 0 } };
+  }
   if (seat.mode === 'edgeL' || seat.mode === 'edgeR') {
     // 边缘挂：身体贴着实屏边，靠边那只手高举抓住边沿，另一只手自然下垂
     // 模型面朝观众，所以屏幕左边那只手是模型的「右手」
@@ -1249,6 +1328,8 @@ function seatSnap(cand) {
   // 边缘挂要等抬手姿势到位后才知道手在哪，所以延后定位；坐/躺锚在髋骨上，可以立刻定位
   seat.positioned = !(cand.mode === 'edgeL' || cand.mode === 'edgeR');
   if (seat.positioned) applySeatPosition(120);
+  /* 坐下：动作库里挑一套坐姿来播；边缘挂不接（那套要一只手抓住边沿） */
+  if (seat.positioned) seatClipStart('sit');
   console.log('[seat] sit ' + cand.mode + ' pose=' + seat.poseIdx);
 }
 
@@ -1262,6 +1343,7 @@ function seatStand(reason) {
   seat.edge = null;
   seat.holdFrom = 0;
   seat.autoFrom = 0;
+  seatClipStop();                      // 片子按权重退场，退回静息
   seat.snooze = true;                  // 刚站起来别立刻又被同一个边缘吸回去
   seat.cooldownUntil = Date.now() + SEAT.cooldownMs;
   seat.positioned = true;
@@ -1458,6 +1540,43 @@ function peekShape() {
   peek.shapeKey = Math.round(r.w) + 'x' + Math.round(r.h);
   const y0 = peek.cmdY != null ? peek.cmdY : Math.round(peekBounds().y);
   if (peek.relY == null) peek.relY = Math.round(y0 - r.y);   // 记下「我比窗口顶边低多少」，之后上下跟着走
+  // 双脚着地：落位前先把窗口上下挪到「脚底踩在任务栏顶边」，再算裁剪 ——
+  // 顺序不能反，裁剪区是窗口内的局部坐标，先裁后挪会让横线整体偏掉。
+  const wy = peekFeetY(r);
+  if (wy != null && Math.abs(wy - y0) > 2) {
+    peek.cmdY = wy;
+    peek.relY = wy - r.y;
+    try {
+      // x 传 null：横向原地不动（座位 x 来自缓存，写回去会把窗口横着拽一段）
+      const mv = window.pet.seatMove(null, wy, 0);
+      if (mv && typeof mv.then === 'function') {
+        return mv.then(() => peekShapeApply(r)).catch(() => peekShapeApply(r));
+      }
+    } catch (_) {}
+  }
+  return peekShapeApply(r);
+}
+
+/* 落位高度：脚底踩在任务栏顶边；但头必须还在目标窗口的纵向范围内，
+ * 否则「探头」会跑到窗口外面去（矮窗口/高窗口就会这样）。 */
+function peekFeetY(r) {
+  const b = peekBounds();
+  const ft = feetScreen();
+  const hd = boneScreen('head');
+  if (!b || !ft || !hd || !seat.area) return null;
+  const floorY = seat.area.y + seat.area.height;
+  let y = Math.round(floorY - ft.y);
+  const pad = Math.min(40, Math.max(12, r.h * 0.08));
+  const lo = Math.round(r.y + pad - hd.y);
+  const hi = Math.round(r.y + r.h - pad - hd.y);
+  if (lo <= hi) y = Math.max(lo, Math.min(hi, y));
+  // 头顶别被推出屏幕顶边
+  const minY = Math.round(seat.area.y - hd.y + 16);
+  if (y < minY) y = minY;
+  return y;
+}
+
+function peekShapeApply(r) {
   try {
     const p = window.pet.shape({ cut: { x: r.x, y: r.y, w: r.w, h: r.h }, side: peek.side, slack: 0 });
     // slack=0：边线严格压在目标窗口边缘上，不留余量（留 8px 会有一小条露进对方窗口里）
@@ -1543,7 +1662,20 @@ function applyPeekPosition(ms) {
   const ty = peek.cmdY != null ? peek.cmdY : b.y;
   const ppm = pxPerMeterNow() || 260;
   let anchorPx;
-  if (peek.stage === 'in' || peek.screen === false) {
+  if (peek.screen) {
+    /* 屏幕边缘：挡人的是屏幕本身（真裁切），所以身子必须整体挪到屏外去，
+     * 只让头和手跨过边线 —— 按头定位，内缩量由 peekInsetM() 给（很小）。 */
+    if (peek.stage === 'in') {
+      // 先整个人退到屏外（屏幕上什么都看不见），再从屏外探进来
+      const hp = boneScreen('hips');
+      if (!hp) return;
+      anchorPx = hp.x + inward * 0.30 * ppm;
+    } else {
+      const hd = boneScreen('head');
+      if (!hd) return;
+      anchorPx = hd.x - inward * peekInsetM() * ppm;   // 头心落在边线内侧
+    }
+  } else if (peek.stage === 'in') {
     // 窗口边缘：先把人整个停在边线外侧（髋在边外 34cm），
     // 之后由 peekWorldShift 在世界坐标里把人「推」进去 —— 裁剪在她开始往里挪之前就上好
     const hp = boneScreen('hips');
@@ -1631,8 +1763,16 @@ function peekInward() {
 }
 
 /* 头心离边线的距离（米）。不用「半身宽」换算：这个模型两肩骨离得很近，
- * 按肩宽算出来的内缩量只有 10 来像素，半张脸还在屏外。改成固定米数更好控。 */
+ * 按肩宽算出来的内缩量只有 10 来像素，半张脸还在屏外。改成固定米数更好控。
+ * 屏幕边缘要小得多：那边是真裁切，「藏没藏住」全靠这个数 ——
+ * 0.15 米时两肩还整个在屏里（看着就是「站在边上用手撑」），
+ * 压到 0.06 米才是「肩压在边线上、胸以下全在屏外」，只露一颗头和两只手。 */
 function peekInsetM() {
+  if (peek.screen) {
+    if (peek.stage === 'out') return 0.14;
+    if (peek.stage === 'grip') return 0.05;
+    return 0.06;
+  }
   return peek.stage === 'out' ? 0.26 : 0.15;
 }
 
@@ -1699,9 +1839,13 @@ function peekArms(w) {
     peek.logAt = performance.now();
     const l = boneScreen('leftHand'), r = boneScreen('rightHand');
     const edgePx = peek.anchorX - (peekBounds() || {}).x;
+    // 头/髋相对边线的像素（正 = 在屏内）。屏幕边缘靠这两个数判断「藏没藏住」
+    const hd = boneScreen('head'), hp2 = boneScreen('hips'), ch = boneScreen('chest');
+    const rel = (p) => (p ? (p.x - edgePx).toFixed(0) : '-');
     console.log('[peek] arms w=' + w.toFixed(2) + ' edge=' + (edgePx || 0).toFixed(0) +
       ' gap=' + (ppm || 0).toFixed(0) + 'px/m L=' + (l ? l.x.toFixed(0) + ',' + l.y.toFixed(0) : '-') +
-      ' R=' + (r ? r.x.toFixed(0) + ',' + r.y.toFixed(0) : '-'));
+      ' R=' + (r ? r.x.toFixed(0) + ',' + r.y.toFixed(0) : '-') +
+      ' H=' + rel(hd) + ' C=' + rel(ch) + ' P=' + rel(hp2));
   }
 }
 
@@ -1719,6 +1863,13 @@ function peekPose() {
   const g = peek.gripW;
   const near = peek.side < 0 ? 'left' : 'right';
   const far = near === 'left' ? 'right' : 'left';
+  // 腿：髋倾斜会让一侧脚高、一侧脚低（±1cm），
+  //   ① 腿根绕 Z 反向抵消髋倾斜 → 腿保持竖直、脚掌水平，不会随着歪身翘起来
+  //   ② 靠近边线那条腿的大腿前压一点、膝盖微屈，重心落在这条腿上，像「站累了靠着墙」
+  const hipsRoll = roll(0.18);
+  const legTilt = -14 * hw;
+  const legBend = 13 * hw;
+  const legFoot = -(legTilt + legBend);      // 脚掌回平
   // 手臂的保底摆位：先让两条胳膊往前抬起来（万一 IK 没跑到，也是「手伸出来」而不是垂着），
   // IK 会把它们再精确打到边线上
   const raise = { left: 0, right: 0 };
@@ -1726,14 +1877,17 @@ function peekPose() {
   raise[far] = 12 * g;
   return {
     bones: [
-      ['hips', 0, 0, roll(0.46)],
-      ['spine', 0, 0, roll(0.21)],
-      ['chest', 0, 0, roll(0.17)],
+      ['hips', 0, 0, hipsRoll],
+      ['spine', 0, 0, roll(0.38)],
+      ['chest', 0, 0, roll(0.28)],
       ['neck', 0, 0, roll(0.10)],
       ['head', 3 * hw, 0, roll(0.06)],
-      ['leftUpperLeg', -2, 0, 0], ['rightUpperLeg', 2, 0, 0],
-      ['leftLowerLeg', 6, 0, 0], ['rightLowerLeg', 4, 0, 0],
-      ['leftFoot', 2, 0, 0], ['rightFoot', 1, 0, 0]
+      ['leftUpperLeg', near === 'left' ? legTilt : 0, 0, -hipsRoll],
+      ['rightUpperLeg', near === 'right' ? legTilt : 0, 0, -hipsRoll],
+      ['leftLowerLeg', near === 'left' ? legBend : 0, 0, 0],
+      ['rightLowerLeg', near === 'right' ? legBend : 0, 0, 0],
+      ['leftFoot', near === 'left' ? legFoot : 0, 0, 0],
+      ['rightFoot', near === 'right' ? legFoot : 0, 0, 0]
     ],
     armSwing: -45 * g,                       // 往前抬手（世界 X），保底
     armRaise: raise                          // 手臂最终位置交给 IK
@@ -2014,6 +2168,7 @@ function updateSeat(dt, now) {
         performance.now() - seat.sitAt > SEAT.lieAfterMs) {
       seat.lying = true;
       applySeatPosition(420);
+      seatClipStart('lie');            // 躺下：换成躺姿片子
     }
     return;
   }
@@ -4032,6 +4187,8 @@ window.pet.onCommand(async (msg) => {
       case 'seat.state':
         return reply(true, {
           mode: seat.mode, lying: seat.lying, pose: seat.poseIdx, w: +seat.w.toFixed(2),
+          clip: seatClip.name, clipPlaying: seatClip.playing, clipKind: seatClip.kind,
+          stream: state.stream ? { form: state.stream.form, frames: state.stream.frames.length, repeat: state.stream.repeat } : null,
           hwnd: seat.hwnd, rel: seat.rel,
           bounds: seat.bounds, area: seat.area, rects: seat.rects.length,
           rectIds: (seat.rects || []).map((x) => x.id),
@@ -4040,7 +4197,8 @@ window.pet.onCommand(async (msg) => {
           liftPx: Number(settings.seatLiftPx) || 0,
           peek: { on: peek.on, stage: peek.stage, side: peek.side, screen: peek.screen, anchorX: peek.anchorX, w: +peek.w.toFixed(2), anchor: peek.debug, probe: peekProbe(),
       positioned: peek.positioned, shapeOn: peek.shapeOn, shapeKey: peek.shapeKey, shapeSize: peek.shapeSize, shapeDirty: peek.shapeDirty,
-      edgeLocal: peek.edgeLocal, shift: peek.shift, lockAt: peek.lockAt, relY: peek.relY, hwnd: peek.hwnd, cmdX: peek.cmdX, cmdY: peek.cmdY }
+      edgeLocal: peek.edgeLocal, shift: peek.shift, lockAt: peek.lockAt, relY: peek.relY, hwnd: peek.hwnd, cmdX: peek.cmdX, cmdY: peek.cmdY,
+      feet: feetScreen(), floorY: seat.area ? seat.area.y + seat.area.height : null }
         });
       case 'peek.toggle':
         return reply(true, { result: await peekToggle(msg.side) });

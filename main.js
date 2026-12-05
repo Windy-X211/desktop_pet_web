@@ -499,7 +499,9 @@ ipcMain.handle('anim-lib-pick', async (_e, kind) => {
 ipcMain.on('drag-window', (_e, { dx, dy }) => {
   if (!win) return;
   const [x, y] = win.getPosition();
-  win.setPosition(x + Math.round(dx), y + Math.round(dy));
+  const nx = x + Math.round(dx), ny = y + Math.round(dy);
+  win.setPosition(nx, ny);
+  notePos(nx, ny);
 });
 
 /* ---------------- 桌面漫步：主进程只做执行器 ----------------
@@ -668,7 +670,7 @@ function applyPeekFollow() {
   const ax = peekFollow.side > 0 ? r.x + r.w : r.x;
   const nx = Math.round(ax + peekFollow.offX);
   const ny = Math.round(r.y + peekFollow.offY);
-  const b = win.getBounds();
+  const b = curBounds();
   if (Date.now() - followLogAt > 2000) {
     followLogAt = Date.now();
     log('[follow] ax=' + Math.round(ax) + ' off=' + peekFollow.offX + ',' + peekFollow.offY +
@@ -676,6 +678,7 @@ function applyPeekFollow() {
   }
   if (Math.abs(nx - b.x) < 1 && Math.abs(ny - b.y) < 1) return;
   win.setPosition(nx, ny);
+  notePos(nx, ny);
 }
 
 ipcMain.handle('peek-follow', (_e, m) => {
@@ -744,6 +747,26 @@ function hwndString() {
 let rgnBusy = false;
 let rgnPending = null;
 
+/* ---------------- 窗口位置缓存 ----------------
+ * win.setPosition 是「投递给 UI 线程」的，紧接着调 getBounds() 往往还拿到旧值
+ * （实测：刚挪到 y=351，getBounds 还是 269）。裁剪区是按 bounds 算的，
+ * 拿到旧值整条横线就会偏几十像素。所以命令过的 250ms 内以命令值为准。 */
+let posCache = null;
+let posAt = 0;
+
+function notePos(x, y) {
+  posCache = { x: Math.round(x), y: Math.round(y) };
+  posAt = Date.now();
+}
+
+function curBounds() {
+  const b = win.getBounds();
+  if (posCache && Date.now() - posAt < 250) return Object.assign({}, b, { x: posCache.x, y: posCache.y });
+  posCache = { x: b.x, y: b.y };
+  posAt = 0;
+  return b;
+}
+
 function applyRegion(rects) {
   const exe = ensureRgnExe();
   if (!exe) { log('[shape] rgn.exe 不可用'); return; }
@@ -801,7 +824,7 @@ function applyRegionArgs(exe, args) {
 
 function applyShapeNow() {
   if (!win || win.isDestroyed()) return null;
-  const b = win.getBounds();
+  const b = curBounds();   // 不能用 getBounds：刚 setPosition 时会拿到旧值，横线整条偏掉
   const W = b.width, H = b.height;
   let rects = null;
   const cut = shapeCut;
@@ -850,31 +873,36 @@ ipcMain.handle('shape', (_e, m) => {
       ? 'side=' + shapeSide + ' cut=' + [Math.round(shapeCut.x), Math.round(shapeCut.y), Math.round(shapeCut.w), Math.round(shapeCut.h)].join(',')
       : 'reset') + ' → ' + rects.map((q) => [q.x, q.y, q.width, q.height].join(',')).join(' | '));
   }
-  return { ok: true, rects, bounds: win.getBounds(), cut: shapeCut };
+  return { ok: true, rects, bounds: curBounds(), cut: shapeCut };
 });
 
 /* 吸附定位：把窗口缓动到目标坐标（对应原版 snapSmoothingTime = 0.12s） */
 let seatTimer = null;
 ipcMain.handle('seat-move', (_e, o) => {
   if (!win || win.isDestroyed()) return { ok: false, error: 'no window' };
-  const x = Math.round(Number(o && o.x));
+  const b0 = curBounds();
+  // x 传 null = 「横向原地不动」，只挪纵向（藏身落位时用，避免拿旧 x 把窗口拽回去）
+  const keepX = !o || o.x == null || o.x === '';
+  const x = keepX ? b0.x : Math.round(Number(o && o.x));
   const y = Math.round(Number(o && o.y));
   if (!Number.isFinite(x) || !Number.isFinite(y)) return { ok: false, error: 'bad target' };
   const ms = Math.max(0, Math.min(800, Number(o && o.ms) || 0));
   if (seatTimer) { clearInterval(seatTimer); seatTimer = null; }
-  const b = win.getBounds();
-  if (ms === 0) { win.setPosition(x, y); return { ok: true, to: { x, y } }; }
+  const b = curBounds();
+  if (ms === 0) { win.setPosition(x, y); notePos(x, y); return { ok: true, to: { x, y }, bounds: curBounds() }; }
   const t0 = Date.now();
   const step = () => {
     if (!win || win.isDestroyed()) { clearInterval(seatTimer); seatTimer = null; return; }
     const k = Math.min(1, (Date.now() - t0) / ms);
     const e = 1 - Math.pow(1 - k, 3);
-    win.setPosition(Math.round(b.x + (x - b.x) * e), Math.round(b.y + (y - b.y) * e));
+    const nx = Math.round(b.x + (x - b.x) * e), ny = Math.round(b.y + (y - b.y) * e);
+    win.setPosition(nx, ny);
+    notePos(nx, ny);
     if (k >= 1) { clearInterval(seatTimer); seatTimer = null; }
   };
   seatTimer = setInterval(step, 16);
   step();
-  return { ok: true, to: { x, y }, ms };
+  return { ok: true, to: { x, y }, ms, bounds: curBounds() };
 });
 
 /* ---------------- 桥：WebSocket + 裸 TCP（JSON-lines） ---------------- */
@@ -933,7 +961,8 @@ async function handle(cmd) {
       const x = Math.round(Number(cmd.x)), y = Math.round(Number(cmd.y));
       if (!Number.isFinite(x) || !Number.isFinite(y)) return wrap(false, null, 'bad x/y');
       win.setPosition(x, y);
-      return wrap(true, { bounds: win.getBounds() });
+      notePos(x, y);
+      return wrap(true, { bounds: curBounds() });
     }
     case 'shape.state':
       return wrap(true, {
