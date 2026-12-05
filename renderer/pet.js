@@ -1214,7 +1214,9 @@ function findSeatCandidate(band) {
     }
   }
 
-  if (settings.edgeHang !== false) {
+  // 屏幕边缘挂（edgeL/edgeR，一只手高举抓住边沿）只在没开「贴边藏身」时才用。
+  // 两个都要抢屏幕边：挂着就永远不会「藏」，姿势也和探头那套对不上 —— 开关开着就让位给藏身。
+  if (settings.edgeHang !== false && settings.peekEdges === false) {
     const hip2 = hip || f;
     const hx = b.x + hip2.x;
     if (hx - area.x <= SEAT.edgePx) return { mode: 'edgeL', target: { x: area.x, y: area.y, w: 0, h: area.height }, edgeX: area.x, edgeY: area.y, dist: 0 };
@@ -1953,6 +1955,11 @@ function peekStart(anchor) {
     if (r0 && b0) peek.relY = Math.round(b0.y - r0.y);
   }
   applyPeekPosition(420);                   // 第一步：整体退到边线外（这时屏幕上看不见人）
+  // 窗口落稳（缓动 420ms）立刻裁上，赶在她开始往里挪之前
+  peek.shapeOn = false;
+  peek.cutOk = false;
+  peek.shapeDirty = true;
+  peek.shapeReadyAt = performance.now() + 470;
   console.log('[peek] in side=' + anchor.side + ' screen=' + anchor.screen);
   return true;
 }
@@ -2049,9 +2056,11 @@ function updatePeek(dt, now) {
     if (seat.mode || panelOpen()) { peekStop('interrupt'); return; }
     syncPeekToTarget();
 
-    // 裁剪只在「姿态稳下来」之后量一次：阶段变了 / 我们自己被伺服挪过 / 目标改了尺寸。
+    // 裁剪只在「姿态/窗口位置稳下来」之后量：阶段变了 / 我们自己被伺服挪过 / 目标改了尺寸。
     // 纯跟随（左右上下一起平移）不重算 —— 相对位置没变，重算只会越算越偏。
-    if (!peek.screen && peek.hwnd != null && peek.positioned && peek.stage !== 'in') {
+    // 'in' 阶段也要量：窗口按边线摆好（约 420ms 缓动）就先裁上，
+    // 等 grip 才裁的话，她已经被窗口挪着「往里走」了一段才被挡住，看着就是裁剪晚了一拍。
+    if (!peek.screen && peek.hwnd != null) {
       const r = seat.rects.find((x) => x.id === peek.hwnd);
       const sizeKey = r ? Math.round(r.w) + 'x' + Math.round(r.h) : '';
       if (!peek.shapeOn) {
@@ -2096,12 +2105,13 @@ function updatePeek(dt, now) {
     // 屏幕边缘和窗口边缘用同一套：窗口摆好就再也不动，探头全靠模型自己横移
     peekWorldShift();
 
-    // 手伸到位之前不动窗口：这时手还没伸出来，按头定位会把身子提前拖进来
+    // 窗口只摆一次：'in' 那一刻按边线摆好并裁上，之后她自己靠 peekWorldShift 挪，
+    // 窗口一动都不动 —— 裁剪线是窗口内局部坐标，窗口不动，线就永远钉在目标窗口边缘上，
+    // 既不会「往里挪的时候还没裁」，也不会有「挪完再重算差一截」。
     if (peek.stage === 'grip' && peek.posAt && now >= peek.posAt) {
       peek.posAt = 0;
       peek.positioned = true;
-      applyPeekPosition(300);                 // 窗口边缘：只此一次把脑袋挪到边线内侧（屏幕边缘早已摆好，这里直接返回）
-      if (!peek.screen) peek.lockAt = now + 340;   // 等窗口停稳再开始推模型
+      if (!peek.screen) peek.lockAt = now + 60;   // 裁剪已就位，手一伸出去就可以开始往里挪
     }
 
     if (now >= peek.stageAt) {
