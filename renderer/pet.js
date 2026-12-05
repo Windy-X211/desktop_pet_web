@@ -2,6 +2,51 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin } from '@pixiv/three-vrm';
 import { VRMAnimationLoaderPlugin, createVRMAnimationClip } from '@pixiv/three-vrm-animation';
+import { restInfoFromVrm, createRetargeter } from './retarget.js';
+import { createMotionLayer } from './motion_layer.js';
+import { createHandFollow } from './hand_follow.js';
+
+/* ============================ 动作自匹配 ============================
+ * BVH 动作文件（format: 'srcquat'）只存源骨架自己的旋转，跟模型无关；
+ * 目标模型的轴向修正、静息朝向、父子链在这里按当前 VRM 现算。
+ * 所以换模型只要重建一次重定向器，动作文件不用重新生成。 */
+const selfMatch = { rest: null, rt: null, model: '' };
+
+/* 流式动作的补充层（视线 / 呼吸 / 末端阻尼），见 motion_layer.js */
+const motionLayer = createMotionLayer();
+
+/* 手部跟随光标：光标靠近手掌时，最近的那只手跟过去（见 hand_follow.js） */
+const handFollow = createHandFollow();
+
+function resetSelfMatch() {
+  selfMatch.rest = null;
+  selfMatch.rt = null;
+  selfMatch.model = '';
+}
+
+/* 模型就绪后调用：必须在任何 vrm.humanoid.update() 改写过 raw 骨骼之前采集静息快照 */
+function buildSelfMatch() {
+  resetSelfMatch();
+  if (!vrm || !vrm.humanoid) return false;
+  try {
+    const keys = HUMAN_BONES.concat(['leftToes', 'rightToes']);
+    selfMatch.rest = restInfoFromVrm(vrm, keys);
+    selfMatch.rest.model = state.modelName || '';
+    selfMatch.rt = createRetargeter(selfMatch.rest);
+    selfMatch.model = state.modelName || '';
+    return true;
+  } catch (e) {
+    console.warn('[selfMatch] 构建失败', e);
+    return false;
+  }
+}
+
+/* 模型无关动作 → 当前模型的帧数据；已经是常规格式就原样返回 */
+function adaptAnim(j) {
+  if (!j || j.format !== 'srcquat') return j;
+  if (!selfMatch.rt) throw new Error('模型还没就绪，无法做动作自匹配');
+  return selfMatch.rt.build(j);
+}
 
 /* ============================ 舞台 ============================ */
 const canvas = document.getElementById('view');
@@ -67,7 +112,12 @@ const DEFAULT_SETTINGS = {
   fpsLimit: 60,
   alwaysOnTop: true,
   followMouse: true,
+  handFollow: true,
   walk: true,
+  motionLayer: true,
+  windowSit: true,
+  edgeHang: true,
+  lieWhileSit: false,
   model: ''
 };
 let settings = { ...DEFAULT_SETTINGS };
@@ -266,13 +316,140 @@ const ACTIONS = {
   },
 
   /* 走路的腿部循环（由 composeWalk 驱动，这里保留占位便于 action.list） */
-  walk: { dur: 1.0, pose: () => ({}) }
+  walk: { dur: 1.0, pose: () => ({}) },
+
+  /* ---- 补齐到 19 组待机（原版 totalIdleAnimations = 18 组 + 1 套自定义）---- */
+
+  /* 挥手 */
+  wave: {
+    dur: 2.8,
+    morphs: { happy: 0.5 },
+    pose(t) {
+      const a = Math.sin(t * Math.PI);
+      const w = Math.sin(t * Math.PI * 4);
+      return {
+        head: [-a * 3, a * 6, a * 3],
+        chest: [0, a * 4, 0],
+        leftLowerArm: [-a * 55, 0, 0],
+        rightLowerArm: [-a * 12, 0, 0],
+        leftShoulder: [0, 0, a * w * 6]
+      };
+    },
+    armSwing: { left: 42, right: 0 }
+  },
+
+  /* 托腮想事情 */
+  think: {
+    dur: 5.2,
+    pose(t) {
+      const a = Math.sin(t * Math.PI);
+      const b = Math.sin(t * Math.PI * 1.5);
+      return {
+        head: [a * 5, a * 9, a * 7],
+        neck: [a * 2, a * 4, a * 3],
+        chest: [-a * 2, 0, 0],
+        leftLowerArm: [-a * 38, 0, 0]
+      };
+    },
+    armSwing: { left: 16, right: -2 }
+  },
+
+  /* 哼歌：头和肩轻轻打拍子 */
+  hum: {
+    dur: 4.4,
+    morphs: { happy: 0.25 },
+    pose(t) {
+      const a = Math.sin(t * Math.PI * 6) * Math.sin(t * Math.PI);
+      return {
+        head: [-Math.abs(a) * 2, a * 5, a * 2],
+        neck: [0, a * 2, 0],
+        leftShoulder: [0, 0, a * 3],
+        rightShoulder: [0, 0, -a * 3],
+        chest: [0, 0, a * 1.5]
+      };
+    }
+  },
+
+  /* 抬手理头发 */
+  fixHair: {
+    dur: 3.2,
+    pose(t) {
+      const a = Math.sin(t * Math.PI);
+      return {
+        head: [a * 4, -a * 8, -a * 4],
+        rightLowerArm: [-a * 62, 0, 0],
+        rightShoulder: [0, 0, -a * 5]
+      };
+    },
+    armSwing: { left: 0, right: 46 }
+  },
+
+  /* 低头看看脚下 */
+  lookDown: {
+    dur: 3.6,
+    pose(t) {
+      const a = Math.sin(t * Math.PI);
+      return {
+        head: [a * 16, 0, 0],
+        neck: [a * 7, 0, 0],
+        chest: [a * 3, 0, 0],
+        spine: [a * 1.5, 0, 0]
+      };
+    }
+  },
+
+  /* 打哈欠 */
+  yawn: {
+    dur: 3.6,
+    morphs: { aa: 0.55, blink: 0.5, happy: 0.15 },
+    pose(t) {
+      const a = Math.sin(t * Math.PI);
+      return {
+        head: [-a * 12, 0, 0],
+        neck: [-a * 4, 0, 0],
+        chest: [-a * 3, 0, 0],
+        leftLowerArm: [-a * 20, 0, 0],
+        rightLowerArm: [-a * 20, 0, 0]
+      };
+    },
+    armSwing: { left: 10, right: 10 }
+  },
+
+  /* 探头凑近看你 */
+  peek: {
+    dur: 3.0,
+    pose(t) {
+      const a = Math.sin(t * Math.PI);
+      return {
+        spine: [a * 4, 0, 0],
+        chest: [a * 3, 0, 0],
+        neck: [a * 3, 0, 0],
+        head: [-a * 6, a * 4, a * 5]
+      };
+    }
+  },
+
+  /* 双手前后轻晃 */
+  swayHands: {
+    dur: 4.2,
+    pose(t) {
+      const a = Math.sin(t * Math.PI * 2) * Math.sin(t * Math.PI);
+      return {
+        head: [0, a * 3, a * 2],
+        leftLowerArm: [-Math.abs(a) * 14, 0, 0],
+        rightLowerArm: [-Math.abs(a) * 14, 0, 0],
+        chest: [0, a * 2, 0]
+      };
+    }
+  }
 };
 
-/* 10 组待机：对应 Mate-Engine 的 totalIdleAnimations = 10 */
+/* 19 组待机：原版 totalIdleAnimations = 18 组（PET_IDLE / PET_IDLE_2..15 / NON_1 / CUSTOM_DANCE），
+ * 仓库那堆 Unity 肌肉曲线没法直接转（见 .me 说明），这里按同样的「件数 + 12s 间隔 + 3s 过渡」补齐 */
 const IDLE_POOL = [
   'lookAround', 'tiltHead', 'sway', 'breatheDeep', 'nod',
-  'shakeHead', 'stretch', 'bounce', 'handsBack', 'lookUp', 'shrug'
+  'shakeHead', 'stretch', 'bounce', 'handsBack', 'lookUp', 'shrug',
+  'wave', 'think', 'hum', 'fixHair', 'lookDown', 'yawn', 'peek', 'swayHands'
 ];
 
 /* ============================ 拖拽惯性 / 漫步 / 触摸 ============================ */
@@ -381,6 +558,7 @@ function walkMaxOffset() {
 }
 
 async function startWalk(dir, meters) {
+  if (seat.mode) return null;
   if (!state.ready) return null;
   resetOrbit();          // 走动时视角先归位，看的是标准侧身
   const token = ++walk.token;
@@ -442,6 +620,7 @@ function updateWalk(dt) {
   }
 
   if (settings.walk === false || walk.enabled === false) return;
+  if (seat.mode) return;   // 坐着不迈步
   if (!state.ready || dragging || panelOpen()) return;
   walk.nextAt -= dt;
   if (walk.nextAt <= 0) {
@@ -604,6 +783,243 @@ let spineShift = 0;
 
 /* 调试：按帧记录动作层角度，定位姿态瞬跳（桥命令 trace.start / trace.get） */
 let traceBuf = null;
+/* ============================ 坐窗口 / 任务栏 / 屏幕边缘挂 ============================
+ * 对照 Mate-Engine AvatarWindowHandler.cs 的真实参数：
+ *   探测半径 24px、必须按住 ≥1s 才允许吸附、坐姿随机轮换、脱开冷却 0.3s、
+ *   拖拽时 15Hz / 空闲时 8Hz 枚举窗口、吸附用 0.12s 缓动。
+ * 我们是 460x820 的透明浮窗，坐上去 = 把窗口挪到「髋骨正好压在目标上边缘」的坐标；
+ * 姿态是 normalized 骨骼上的加法层，权重独立，坐上去期间走路与待机动作被压住。
+ */
+const SEAT = {
+  probePx: 24,     // 上边缘探测半径
+  edgePx: 12,      // 屏幕左右边缘吸附距离
+  holdMs: 1000,    // 按住多久才允许坐
+  cooldownMs: 300, // 脱开冷却
+  liftM: 0.10,     // 髋骨比坐面高多少（米）
+  lieLiftM: 0.13,  // 躺姿时身体中线比边沿高多少
+  lieAfterMs: 60000
+};
+
+const seat = {
+  mode: null,        // null | 'window' | 'taskbar' | 'edgeL' | 'edgeR'
+  lying: false,
+  w: 0,              // 姿态权重 0..1
+  poseIdx: 0,
+  target: null,      // 目标矩形
+  edge: null,        // 吸附点（屏幕坐标）
+  candidate: null,
+  holdFrom: 0,
+  cooldownUntil: 0,
+  nextScanAt: 0,
+  rects: [],
+  bounds: null,
+  area: null,
+  positioned: true,
+  sitAt: 0
+};
+
+/* 4 套坐姿：legs = [大腿角, 小腿角, 脚踝角]（度，X 轴正方向为「向后」，所以大腿前抬取负） */
+const SIT_POSES = [
+  { legs: [[-82, 82, -6], [-82, 82, -6]], spine: 3, armSwing: 8, head: [0, 0, 0], raise: 0 },   // 并腿悬垂
+  { legs: [[-78, 70, -4], [-58, 100, -10]], spine: 2, armSwing: 10, head: [0, -6, 0], raise: 0 }, // 一条腿晃
+  { legs: [[-104, 112, 4], [-104, 112, 4]], spine: 10, armSwing: 34, head: [0, 4, 0], raise: 0 }, // 抱膝
+  { legs: [[-80, 62, -6], [-74, 78, -6]], spine: 4, armSwing: 6, head: [0, 8, 4], raise: 0 }      // 侧身撑边
+];
+
+let seatGeomBusy = false;
+async function refreshSeatGeom() {
+  if (seatGeomBusy || typeof window.pet?.winRects !== 'function') return;
+  seatGeomBusy = true;
+  try {
+    const [b, r] = await Promise.all([window.pet.windowBounds(), window.pet.winRects()]);
+    if (b && b.bounds) { seat.bounds = b.bounds; seat.area = b.workArea; }
+    if (r && Array.isArray(r.wins)) seat.rects = r.wins;
+  } catch (_) {
+  } finally {
+    seatGeomBusy = false;
+  }
+}
+
+/* 骨骼世界坐标 → 窗口内 CSS 像素（坐姿定位全靠这个锚点） */
+const _seatV = new THREE.Vector3();
+function boneScreen(bone) {
+  const n = NORM.get(bone);
+  if (!n) return null;
+  n.getWorldPosition(_seatV).project(camera);
+  return { x: (_seatV.x * 0.5 + 0.5) * window.innerWidth, y: (-_seatV.y * 0.5 + 0.5) * window.innerHeight };
+}
+
+/* 找吸附点：其它窗口上边缘 > 任务栏 > 屏幕左右边缘 */
+function findSeatCandidate() {
+  const b = seat.bounds, area = seat.area;
+  if (!b || !area) return null;
+  const h = boneScreen('hips');
+  if (!h) return null;
+  const sx = b.x + h.x, sy = b.y + h.y;
+
+  let best = null;
+  let bestD = SEAT.probePx + 1;
+  for (const r of seat.rects) {
+    if (sx < r.x + 40 || sx > r.x + r.w - 40) continue;
+    const d = Math.abs(sy - r.y);
+    if (d < bestD) {
+      bestD = d;
+      best = { mode: 'window', target: r, edgeX: clamp(sx, r.x + 48, r.x + r.w - 48), edgeY: r.y };
+    }
+  }
+  if (best) return best;
+
+  const barY = area.y + area.height;
+  if (Math.abs(sy - barY) <= SEAT.probePx + 6 && sx > area.x && sx < area.x + area.width) {
+    return { mode: 'taskbar', target: { x: area.x, y: barY, w: area.width, h: 0 }, edgeX: clamp(sx, area.x + 48, area.x + area.width - 48), edgeY: barY };
+  }
+
+  if (settings.edgeHang !== false) {
+    if (sx - area.x <= SEAT.edgePx) return { mode: 'edgeL', target: { x: area.x, y: area.y, w: 0, h: area.height }, edgeX: area.x, edgeY: area.y };
+    if (area.x + area.width - sx <= SEAT.edgePx) return { mode: 'edgeR', target: { x: area.x + area.width, y: area.y, w: 0, h: area.height }, edgeX: area.x + area.width, edgeY: area.y };
+  }
+  return null;
+}
+
+function seatPose() {
+  if (seat.mode === 'edgeL' || seat.mode === 'edgeR') {
+    // 边缘挂：身体贴着实屏边，靠边那只手高举抓住边沿，另一只手自然下垂
+    // 模型面朝观众，所以屏幕左边那只手是模型的「右手」
+    const near = seat.mode === 'edgeL' ? 'right' : 'left';
+    const far = near === 'left' ? 'right' : 'left';
+    return {
+      bones: [
+        ['leftUpperLeg', -4, 0, 0], ['rightUpperLeg', -4, 0, 0],
+        ['leftLowerLeg', 14, 0, 0], ['rightLowerLeg', 14, 0, 0],
+        ['leftFoot', 8, 0, 0], ['rightFoot', 8, 0, 0],
+        ['spine', 0, 0, 2], ['chest', 0, 0, 1], ['head', -4, 0, 0]
+      ],
+      armSwing: 0,
+      armRaise: { [near]: 148, [far]: 6 }
+    };
+  }
+  if (seat.lying) {
+    return {
+      bones: [
+        ['hips', 0, 0, 88],
+        ['leftUpperLeg', -6, 0, 0], ['rightUpperLeg', -4, 0, 0],
+        ['leftLowerLeg', 10, 0, 0], ['rightLowerLeg', 8, 0, 0],
+        ['leftFoot', -6, 0, 0], ['rightFoot', -6, 0, 0],
+        ['spine', 0, 0, -4], ['chest', 0, 0, -2], ['neck', 0, 0, -3], ['head', 0, 0, -6]
+      ],
+      armSwing: -4,
+      armRaise: { left: 14, right: 4 }
+    };
+  }
+  const P = SIT_POSES[seat.poseIdx % SIT_POSES.length];
+  const leg = (side, i) => {
+    const l = P.legs[i];
+    return [[side + 'UpperLeg', l[0], 0, 0], [side + 'LowerLeg', l[1], 0, 0], [side + 'Foot', l[2], 0, 0]];
+  };
+  return {
+    bones: [
+      ...leg('left', 0), ...leg('right', 1),
+      ['spine', P.spine, 0, 0], ['chest', P.spine * 0.4, 0, 0],
+      ['neck', P.head[0] * 0.4, P.head[1] * 0.4, P.head[2] * 0.4],
+      ['head', P.head[0] - 3, P.head[1], P.head[2]]
+    ],
+    armSwing: P.armSwing,
+    armRaise: { left: P.raise || 0, right: P.raise || 0 }
+  };
+}
+
+/* 把窗口挪到「锚点落在吸附点」的位置 */
+function applySeatPosition(ms) {
+  const b = seat.bounds;
+  const onEdge = seat.mode === 'edgeL' || seat.mode === 'edgeR';
+  const h = boneScreen(seat.mode === 'edgeL' ? 'rightHand' : seat.mode === 'edgeR' ? 'leftHand' : 'hips');
+  if (!b || !h || !seat.edge) return;
+  const ppm = pxPerMeter();
+  let tx, ty;
+  if (onEdge) {
+    tx = seat.edge.x - h.x;          // 抬起的那只手钉在屏幕边缘上
+    ty = b.y;
+  } else if (seat.lying) {
+    tx = (seat.edge.x + 0.35 * ppm) - h.x;   // 头朝左躺，身体沿边沿铺开，重心右移
+    ty = (seat.edge.y - SEAT.lieLiftM * ppm) - h.y;
+  } else {
+    tx = seat.edge.x - h.x;
+    ty = (seat.edge.y - SEAT.liftM * ppm) - h.y;
+  }
+  try { window.pet.seatMove(Math.round(tx), Math.round(ty), ms); } catch (_) {}
+}
+
+function seatSnap(cand) {
+  if (Date.now() < seat.cooldownUntil) return;
+  seat.mode = cand.mode;
+  seat.lying = false;
+  seat.target = cand.target;
+  seat.edge = { x: cand.edgeX, y: cand.edgeY };
+  seat.poseIdx = Math.floor(Math.random() * SIT_POSES.length);
+  seat.w = 0;
+  seat.sitAt = performance.now();
+  seat.candidate = null;
+  seat.holdFrom = 0;
+  stopWalk();
+  if (brain.current) { brain.current = null; brain.fading.length = 0; }
+  // 边缘挂要等抬手姿势到位后才知道手在哪，所以延后定位；坐/躺锚在髋骨上，可以立刻定位
+  seat.positioned = !(cand.mode === 'edgeL' || cand.mode === 'edgeR');
+  if (seat.positioned) applySeatPosition(120);
+  console.log('[seat] sit ' + cand.mode + ' pose=' + seat.poseIdx);
+}
+
+function seatStand(reason) {
+  if (!seat.mode) return;
+  console.log('[seat] stand (' + (reason || '') + ')');
+  seat.mode = null;
+  seat.lying = false;
+  seat.candidate = null;
+  seat.target = null;
+  seat.edge = null;
+  seat.holdFrom = 0;
+  seat.cooldownUntil = Date.now() + SEAT.cooldownMs;
+  seat.positioned = true;
+}
+
+function updateSeat(dt, now) {
+  const on = settings.windowSit !== false;
+  if (!on && seat.mode) seatStand('off');
+
+  const tgt = seat.mode ? 1 : 0;
+  seat.w += (tgt - seat.w) * Math.min(1, dt / 0.22);
+  if (Math.abs(tgt - seat.w) < 0.005) seat.w = tgt;
+  if (!on) return;
+
+  if (now >= seat.nextScanAt) {
+    seat.nextScanAt = now + (dragging ? 66 : 125);
+    refreshSeatGeom();
+  }
+
+  if (seat.mode) {
+    if (!seat.positioned && seat.w > 0.85) { seat.positioned = true; applySeatPosition(200); }
+    // 目标窗口被关掉/挪走 → 自己站起来，别悬在半空
+    if (seat.mode === 'window' && seat.rects.length) {
+      const still = seat.rects.some((r) => Math.abs(r.y - seat.target.y) <= 8 && Math.abs(r.x - seat.target.x) <= 24 && Math.abs(r.w - seat.target.w) <= 24);
+      if (!still) seatStand('target-moved');
+    }
+    if (settings.lieWhileSit && !seat.lying && (seat.mode === 'window' || seat.mode === 'taskbar') &&
+        performance.now() - seat.sitAt > SEAT.lieAfterMs) {
+      seat.lying = true;
+      applySeatPosition(420);
+    }
+    return;
+  }
+
+  if (dragging && Date.now() >= seat.cooldownUntil) {
+    seat.candidate = findSeatCandidate();
+    if (!seat.candidate) seat.holdFrom = 0;
+    else if (!seat.holdFrom) seat.holdFrom = Date.now();
+  } else {
+    seat.candidate = null;
+    seat.holdFrom = 0;
+  }
+}
+
 function recordTrace(life) {
   if (!traceBuf || !life) return;
   const g = (k) => { const v = life.pose.get(k) || [0, 0, 0]; return [+v[0].toFixed(2), +v[1].toFixed(2), +v[2].toFixed(2)]; };
@@ -652,6 +1068,7 @@ function composeLife(dt) {
   /* 3) 手臂自然摆动（在 normalized 空间，基准是"自然下垂"） */
   const armPhase = Math.sin(base.t * 0.62);
   const armSwing = { left: armPhase * 4.2, right: -armPhase * 4.2 };
+  const armRaise = { left: 0, right: 0 };   // 抬臂（坐窗口抓边用），绕世界 Z 轴
   add('leftLowerArm', -Math.abs(armPhase) * 2.5, 0, 0);
   add('rightLowerArm', -Math.abs(armPhase) * 2.5, 0, 0);
 
@@ -699,7 +1116,7 @@ function composeLife(dt) {
     const curDef = ACTIONS[brain.current.name];
     if (curDef && brain.current.t >= curDef.dur) brain.current = null;
   }
-  if (!brain.current && brain.nextAt <= 0 && settings.idleInterval > 0) {
+  if (!brain.current && brain.nextAt <= 0 && settings.idleInterval > 0 && !seat.mode) {
     startAction(pickIdleAction());
     brain.nextAt = settings.idleInterval * (0.65 + Math.random() * 0.7);
   }
@@ -781,7 +1198,18 @@ function composeLife(dt) {
     armSwing.right += -aR * 0.5;
   }
 
-  return { pose, armSwing, morphs };
+  /* 8) 坐窗口 / 任务栏 / 边缘挂：独立权重的姿态层，压在最上面
+   *    走路与待机在上面已被压住（brain 不排新动作、step 也停了），这里只需叠姿态 */
+  if (seat.w > 0.001) {
+    const sp = seatPose();
+    for (const [bone, x, y, z] of sp.bones) add(bone, x, y, z, seat.w);
+    armSwing.left += sp.armSwing * seat.w;
+    armSwing.right += sp.armSwing * seat.w;
+    armRaise.left += sp.armRaise.left * seat.w;
+    armRaise.right += sp.armRaise.right * seat.w;
+  }
+
+  return { pose, armSwing, armRaise, morphs };
 }
 
 /* ============================ 视线 ============================ */
@@ -901,6 +1329,8 @@ function applyLife(life, blink) {
   }
 
   // 手臂：基准（自然下垂）+ 绕世界 X 轴前后摆（局部轴可能是手臂自身方向，会变成"拧"，所以换算到世界轴）
+  // 抬臂（armRaise）绕世界 Z 轴：左臂 +Z 抬向外侧，右臂取反，正数=抬高
+  const _raiseQ = new THREE.Quaternion();
   for (const side of ['left', 'right']) {
     const key = side + 'UpperArm';
     const n = NORM.get(key);
@@ -911,7 +1341,14 @@ function applyLife(life, blink) {
     const pq = parent.getWorldQuaternion(new THREE.Quaternion());
     const dq = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), THREE.MathUtils.degToRad(swing));
     const localDelta = pq.clone().invert().multiply(dq).multiply(pq);
-    n.quaternion.copy(localDelta).multiply(baseQ);
+    let q = localDelta.multiply(baseQ);
+    const raise = (life.armRaise && life.armRaise[side]) || 0;
+    if (raise) {
+      _raiseQ.setFromAxisAngle(new THREE.Vector3(0, 0, 1), THREE.MathUtils.degToRad(raise * (side === 'left' ? 1 : -1)));
+      const lz = pq.clone().invert().multiply(_raiseQ).multiply(pq);
+      q = lz.multiply(q);
+    }
+    n.quaternion.copy(q);
   }
 
   // 髋部位置永远回到静息：任何上下浮动都会把双脚带离地面
@@ -931,8 +1368,8 @@ function applyLife(life, blink) {
     if (rest && !pose.has(key)) n.quaternion.copy(rest);
   }
 
-  // 收势：把「停下那一瞬」的姿态平滑交回上面算出的静息层
-  if (settle.q) applySettle(dt || 0.016);
+  // 收势：先把「本帧算出来的静息姿态」存成目标（mixer 之后再拿它做混合）
+  snapshotIdlePose();
 
   const em = vrm?.expressionManager;
   if (em) {
@@ -959,19 +1396,55 @@ function applyLife(life, blink) {
 }
 
 /* 外部流式覆盖：写在 raw 骨骼上，必须在 vrm.update() 之后调用
- * form='quat' 时 slot.q 直接是四元数（restQ * q）；form='euler' 时是旧的欧拉角度 */
+ * form='quat' 时 slot.q 直接是四元数（restQ * q）；form='euler' 时是旧的欧拉角度
+ *
+ * 收尾（streamMix）：四元数不能往 identity 上插值 —— identity 是绑定姿势（T-pose），
+ * 那样动作结束会被拽成 T-pose 再弹回静息，比硬切还难看。这里改成在 raw 骨骼上做叠加：
+ * vrm.update() 已经把静息姿态写进 raw 骨骼，我们按权重把流式姿态 slerp 上去，
+ * 权重从 1 降到 0 就是「流式姿态慢慢退场、静息姿态原样留下」，目标永远是活的静息。 */
 function applyStreamOverrides() {
+  const mix = streamFade.dur > 0 ? streamFade.w : 1;
   for (const [boneName, slot] of state.overrides) {
     const b = resolveBone(boneName);
     if (!b) continue;
-    if (slot.q) b.node.quaternion.copy(b.restQ).multiply(_q2.set(slot.q[0], slot.q[1], slot.q[2], slot.q[3]));
-    else b.node.quaternion.copy(b.restQ).multiply(quatFromDeg(slot.r[0], slot.r[1], slot.r[2]));
-    if (slot.p[0] || slot.p[1] || slot.p[2]) b.node.position.copy(b.restP).add(_v.set(slot.p[0], slot.p[1], slot.p[2]));
-    if (slot.s[0] !== 1 || slot.s[1] !== 1 || slot.s[2] !== 1) b.node.scale.copy(b.restS).multiply(_v.set(slot.s[0], slot.s[1], slot.s[2]));
+    // 目标四元数 = restQ * delta
+    if (slot.q) _qs1.set(slot.q[0], slot.q[1], slot.q[2], slot.q[3]);
+    else _qs1.copy(quatFromDeg(slot.r[0], slot.r[1], slot.r[2]));
+    _qs1.premultiply(b.restQ);
+    if (mix >= 1) b.node.quaternion.copy(_qs1);
+    else b.node.quaternion.slerp(_qs1, mix);
+    if (slot.p[0] || slot.p[1] || slot.p[2]) {
+      _v.set(slot.p[0], slot.p[1], slot.p[2]).add(b.restP);
+      if (mix >= 1) b.node.position.copy(_v);
+      else b.node.position.lerp(_v, mix);
+    }
+    if (slot.s[0] !== 1 || slot.s[1] !== 1 || slot.s[2] !== 1) {
+      _v.set(b.restS.x * slot.s[0], b.restS.y * slot.s[1], b.restS.z * slot.s[2]);
+      if (mix >= 1) b.node.scale.copy(_v);
+      else b.node.scale.lerp(_v, mix);
+    }
   }
 }
 
 /* ============================ 流式动作 ============================ */
+/* 流式动作的收尾权重：1 = 完全用流式姿态，0 = 完全交还静息（见 applyStreamOverrides） */
+const streamFade = { w: 1, dur: 0 };
+
+function updateStreamFade(dt) {
+  if (streamFade.dur <= 0) return;
+  streamFade.w = Math.max(0, streamFade.w - dt / streamFade.dur);
+  if (streamFade.w <= 0) {
+    streamFade.w = 1;
+    streamFade.dur = 0;
+    clearStreamNow();
+  }
+}
+
+function resetStreamFade() {
+  streamFade.w = 1;
+  streamFade.dur = 0;
+}
+
 function newStream(payload) {
   const sd = payload.stream_data || {};
   const fmt = String(sd.format || payload.format || 'euler');
@@ -1009,12 +1482,14 @@ function updateStream(now) {
   state.overrides.clear();
   state.streamMorphs.clear();
   const st = state.stream;
-  if (!st || st.frames.length === 0) return;
+  if (!st || !Array.isArray(st.frames) || st.frames.length === 0) return;
 
   const raw = (now - st.startedAt) / st.interval;
   const n = st.frames.length;
   let i0 = Math.floor(raw);
   let frac = raw - i0;
+  if (!Number.isFinite(i0)) i0 = 0;     // 时间/间隔算出 NaN 时别让帧索引整个塌掉
+  frac = Number.isFinite(frac) ? frac : 0;
   const o0 = new Map(), o1 = new Map(), m0 = new Map(), m1 = new Map();
 
   if (st.form === 'quat') {
@@ -1032,6 +1507,19 @@ function updateStream(now) {
     }
     const w = clamp((now - st.startedAt) / Math.max(1, st.fade), 0, 1);
     const names = st.params;
+    if (!Array.isArray(names) || !f0) {
+      // 只报一次，别每帧刷屏；同时保住渲染循环不被一个坏流打断
+      if (!updateStream._warned) {
+        updateStream._warned = true;
+        console.warn('[stream] 四元数帧取不到，已跳过', {
+          form: st.form, n, i0, raw: String(raw), repeat: st.repeat,
+          interval: st.interval, startedAt: st.startedAt, now,
+          paramsType: Array.isArray(names) ? names.length : typeof names,
+          frame0: f0 ? f0.length : String(f0)
+        });
+      }
+      return;
+    }
     const len = Math.min(names.length, f0.length >> 2);
     for (let i = 0; i < len; i++) {
       const k = i * 4;
@@ -1088,7 +1576,8 @@ async function loadModel() {
     if (o.isBone) BONES.set(o.name, { name: o.name, node: o, restQ: o.quaternion.clone(), restP: o.position.clone(), restS: o.scale.clone() });
   });
   if (vrm.humanoid) {
-    for (const k of HUMAN_BONES) {
+    // toes 也要进别名表，否则动作里的脚趾轨道会被 resolveBone 丢掉
+    for (const k of HUMAN_BONES.concat(['leftToes', 'rightToes'])) {
       const node = vrm.humanoid.getRawBoneNode?.(k) || vrm.humanoid.getNormalizedBoneNode?.(k);
       if (node) ALIAS.set(k, node.name);
     }
@@ -1112,7 +1601,7 @@ async function loadModel() {
   NORM.clear();
   NORM_REST.clear();
   ARM_BASE.clear();
-  clearSettle();                // 换模型后旧的收势快照指向已废弃骨骼，必须清掉
+  clearReturn();                // 换模型后旧的收势快照指向已废弃骨骼，必须清掉
   if (vrm.humanoid) {
     for (const k of HUMAN_BONES) {
       const node = vrm.humanoid.getNormalizedBoneNode?.(k);
@@ -1135,6 +1624,12 @@ async function loadModel() {
   state.metaVersion = metaVersion;
   state.bones = BONES.size;
   state.arms = ARM_BASE.get('left') ? 'ok' : 'none';
+
+  // 动作自匹配：此刻 raw 骨骼还是文件里的静息值，正好拿来做重定向基准
+  buildSelfMatch();
+  motionLayer.reset();
+  handFollow.reset();
+  try { anim.cache.clear(); } catch (_) {}
 
   // 步长由一个腿摆循环实际能跨出的距离决定：stride = 4 × 腿长 × sin(摆幅)
   try {
@@ -1236,6 +1731,9 @@ function loop(now) {
   acc = 0;
 
   if (state.ready) {
+    // 动画结束 / 收势收尾都在帧首处理：不能放在 mixer.update() 里同步 stop
+    if (pendingAnimEnd) { pendingAnimEnd = false; stopAnim(); }
+    if (pendingActionRelease) { pendingActionRelease = false; releaseHeld(); }
     // 眨眼
     base.blinkTimer -= dt;
     if (base.blinkTimer <= 0) { base.blinkPhase = 0; base.blinkTimer = 2.6 + Math.random() * 3.6; }
@@ -1250,14 +1748,36 @@ function loop(now) {
     updateSway(dt);
     updateWalk(dt);
     updateFacing(dt);
+    updateSeat(dt, now);
     if (state.life !== false) {
       const life = composeLife(dt);
-      applyLife(life, blink, dt);
+      applyLife(life, blink);
       recordTrace(life);
     }
     mixer?.update(dt);
+    // 收势层必须盖在 mixer 之后：片子给的姿态在这里被平滑收回静息
+    if (state.life !== false) applyReturn(dt);
+    // 手部跟随写在 normalized 骨骼上，必须早于 vrm.update（它才把 normalized 映射回 raw）
+    handFollow.apply(dt, {
+      enabled: settings.handFollow !== false,
+      vrm,
+      norm: NORM,
+      camera,
+      pointer: hoverPoint,
+      pointerWorld: hoverPoint.inside ? pointerWorld : null,
+      blocked: dragging || orbiting || panelOpen()
+    });
     vrm.update(dt);
+    updateStreamFade(dt);
     applyStreamOverrides();
+    // 补充层必须压在流式覆盖之后：那里会把 applyLife 写的视线整个盖掉
+    motionLayer.apply(dt, {
+      enabled: settings.motionLayer !== false,
+      bones: state.overrides,
+      resolve: resolveBone,
+      look: settings.followMouse ? lookSm : null,
+      t: now / 1000
+    });
     updateRegions();
     updateBubblePosition();
   }
@@ -1434,6 +1954,8 @@ window.addEventListener('mousedown', (e) => {
   if (!hovering && !panelOpen()) return;
   // 被抓住就停下脚步
   stopWalk();
+  if (seat.mode) seatStand('drag');   // 坐着的状态一拖就下来，别拖着坐姿跑
+  seat.holdFrom = 0;
   dragging = true;
   dragMoved = 0;
   lastScreen = { x: e.screenX, y: e.screenY };
@@ -1444,6 +1966,14 @@ window.addEventListener('mouseup', () => {
   if (dragging && dragMoved < 4) {
     // 点一下没拖动 = 摸头
     startAction('pat');
+  }
+  // 拖到窗口上边缘按住够久再松手 → 坐上去（对应原版 holdSeconds 判定）
+  if (dragging && dragMoved >= 4 && seat.holdFrom && Date.now() - seat.holdFrom >= SEAT.holdMs) {
+    const cached = seat.candidate;
+    refreshSeatGeom().then(() => {
+      const c = findSeatCandidate() || cached;   // 松手瞬间用最新窗口矩形复核一次
+      if (c) seatSnap(c);
+    });
   }
   dragging = false;
   lastScreen = null;
@@ -1597,6 +2127,11 @@ document.getElementById('lib-close').addEventListener('click', (e) => {
   closeModelLib();
 });
 
+document.getElementById('panel-close').addEventListener('click', (e) => {
+  e.stopPropagation();
+  panel.classList.remove('show');
+});
+
 window.addEventListener('keydown', (e) => {
   if (e.key === 'm' || e.key === 'M') togglePanel();
   if (e.key === 'Escape') { panel.classList.remove('show'); closeCtx(); closeModelLib(); closeAnimLib(); }
@@ -1635,7 +2170,11 @@ const ui = {
   fps: document.getElementById('s-fps'),
   top: document.getElementById('s-top'),
   follow: document.getElementById('s-follow'),
+  hand: document.getElementById('s-handfollow'),
   walk: document.getElementById('s-walk'),
+  sit: document.getElementById('s-sit'),
+  hang: document.getElementById('s-hang'),
+  lie: document.getElementById('s-lie'),
   model: document.getElementById('s-model')
 };
 const labels = {
@@ -1664,7 +2203,11 @@ function syncUi() {
   ui.fps.value = settings.fpsLimit;
   ui.top.checked = settings.alwaysOnTop;
   ui.follow.checked = settings.followMouse;
+  if (ui.hand) ui.hand.checked = settings.handFollow !== false;
   if (ui.walk) ui.walk.checked = settings.walk !== false;
+  if (ui.sit) ui.sit.checked = settings.windowSit !== false;
+  if (ui.hang) ui.hang.checked = settings.edgeHang !== false;
+  if (ui.lie) ui.lie.checked = settings.lieWhileSit === true;
   ui.model.value = settings.model || '';
   setScaleLabel(wheelScale);
   labels.idle.textContent = settings.idleInterval + 's';
@@ -1694,7 +2237,11 @@ document.getElementById('b-apply').addEventListener('click', async () => {
   settings.scale = wheelScale;
   settings.alwaysOnTop = ui.top.checked;
   settings.followMouse = ui.follow.checked;
+  settings.handFollow = ui.hand ? ui.hand.checked : settings.handFollow;
   settings.walk = ui.walk ? ui.walk.checked : settings.walk;
+  if (ui.sit) settings.windowSit = ui.sit.checked;
+  if (ui.hang) settings.edgeHang = ui.hang.checked;
+  if (ui.lie) settings.lieWhileSit = ui.lie.checked;
   const modelChanged = ui.model.value && ui.model.value !== settings.model;
   settings.model = ui.model.value || settings.model;
   await window.pet.saveSettings({ ...settings, model: settings.model });
@@ -1938,12 +2485,17 @@ async function fetchAnimData(name) {
   const r = await fetch('/anims/' + encodeURIComponent(name) + '.json', { cache: 'no-store' });
   if (!r.ok) throw new Error('HTTP ' + r.status);
   const j = await r.json();
-  if (!Array.isArray(j.params) || !Array.isArray(j.values)) throw new Error('帧数据格式不对');
-  anim.cache.set(name, j);
-  return j;
+  // 模型无关动作（srcquat）在这里现算成当前模型的帧数据，结果进缓存，只算一次
+  await new Promise((res) => setTimeout(res, 0));   // 让载入提示先画出来，长动作重定向不闷帧
+  const data = adaptAnim(j);
+  if (!data || !Array.isArray(data.params) || !Array.isArray(data.values)) throw new Error('帧数据格式不对');
+  anim.cache.set(name, data);
+  return data;
 }
 
-/* 收尾：从末帧缓出到静止姿（借流式通道做淡出，避免硬切回待机）
+/* 收尾：从末帧缓出到静止姿（旧方案，已改用 streamFade 权重退场 —— 见 applyStreamOverrides）
+ * 这个函数把四元数往 identity 插值，而 identity 是绑定姿势（T-pose），
+ * 现在只在没有别的退场手段时才会用到，正常播放路径已不再调用。
  * 用 (1-t)² 的减速曲线 + 360ms：线性归零在尾巴上会「突然停住」 */
 function fadeOutStream(prev) {
   const last = prev.frames[prev.frames.length - 1];
@@ -2004,19 +2556,35 @@ function detachFin() {
   anim.finHandler = null;
 }
 
-function stopAction(fade = 0.4) {
+/* 真正放开动作（绑定归还骨骼）。只允许在帧首调用：解绑会 restoreOriginalState()
+ * 把骨骼写回旧快照，紧接着 applyLife 就会用本帧姿态盖掉，看不到那一帧。 */
+function releaseAction() {
   const act = anim.action;
   const clip = anim.clip;
   anim.action = null;
   anim.clip = null;
   detachFin();
   if (!act) return;
-  // fade<=0.15 表示「马上换下一个动画」，不需要收势，新动画会立刻盖上来。
-  // 其余情况先拍下当前姿态，再让 mixer 立刻解绑：解绑会 restoreOriginalState()
-  // 写回绑定时旧快照，但下一帧 applyLife 会用拍下来的姿态接住，看不到跳变。
-  if (fade > 0.15) captureSettle(fade);
   try { act.stop(); } catch (_) {}
   if (mixer && clip) { try { mixer.uncacheClip(clip); } catch (_) {} }
+}
+
+/* 释放「收势期间被保住」的那个动作 */
+function releaseHeld() {
+  const act = ret.act;
+  const clip = ret.clip;
+  ret.act = null;
+  ret.clip = null;
+  if (!act) return;
+  if (anim.action === act) { anim.action = null; anim.clip = null; detachFin(); }
+  try { act.stop(); } catch (_) {}
+  if (mixer && clip) { try { mixer.uncacheClip(clip); } catch (_) {} }
+}
+
+/* 切换动画用：立刻放手，新动画马上盖上来（不做收势） */
+function stopAction() {
+  clearReturn();
+  releaseAction();
 }
 
 /* ---------------- 播放 ---------------- */
@@ -2024,7 +2592,7 @@ function beginAnimCommon() {
   anim.token++;
   clearTimeout(anim.timer);
   detachFin();
-  clearSettle();                // 新动画从干净姿态起步，别和上一段收势打架
+  clearReturn();                // 新动画从干净姿态起步，别和上一段收势打架
   // 播放期间关掉自主走动，否则会一边跳舞一边横移
   anim.walkWas = walk.enabled !== false;
   if (walk.on) stopWalk();
@@ -2045,9 +2613,10 @@ async function playBvh(name) {
     return { ok: false, error: String(e && e.message || e) };
   }
   beginAnimCommon();
-  stopAction(0);                // 两种动画互斥（交接，不需要收势）
+  stopAction();                 // 两种动画互斥（交接，不做收势）
   anim.current = name;
   anim.curSource = 'bvh';
+  resetStreamFade();
   clearStreamNow();
   state.stream = newStream({
     stream_data: {
@@ -2062,7 +2631,7 @@ async function playBvh(name) {
   const durMs = (data.interval_ms || 33) * data.values.length;
   if (!anim.loop) {
     const tok = anim.token;
-    anim.timer = setTimeout(() => { if (tok === anim.token) stopAnim(); }, durMs + 120);
+    anim.timer = setTimeout(() => { if (tok === anim.token) pendingAnimEnd = true; }, durMs + 120);
   }
   renderAnimList();
   return { ok: true, source: 'bvh', name, frames: data.values.length, duration_ms: Math.round(durMs), loop: anim.loop };
@@ -2078,13 +2647,14 @@ async function playVrma(name) {
     return { ok: false, error: String(e && e.message || e) };
   }
   beginAnimCommon();
+  resetStreamFade();
   clearStreamNow();             // 两种动画互斥
-  stopAction(0);
+  stopAction();
 
   const act = mixer.clipAction(clip);
   act.reset();
   act.setLoop(anim.loop ? THREE.LoopRepeat : THREE.LoopOnce, anim.loop ? Infinity : 1);
-  act.clampWhenFinished = true;
+  act.clampWhenFinished = true;   // 末帧保持住，交给收势层往下接，不要一拍就弹回
   act.fadeIn(0.25).play();
   anim.action = act;
   anim.clip = clip;
@@ -2093,16 +2663,16 @@ async function playVrma(name) {
 
   if (!anim.loop) {
     const tok = anim.token;
-    // 用 mixer 的 finished 事件收势：片子一播完就开始回静息，
-    // 而不是僵在末帧上等定时器（那段「停住不动」最像卡顿）。
+    // finished 只在回调里置位：它是从 mixer.update() 里发出来的，
+    // 在这里同步 stop 会让当前这一帧渲染出解绑后的旧快照（画面闪一下）。
     anim.finHandler = (e) => {
       if (e.action !== act) return;
       detachFin();
-      if (tok === anim.token && anim.current) stopAnim();
+      if (tok === anim.token && anim.current) pendingAnimEnd = true;
     };
     mixer.addEventListener('finished', anim.finHandler);
     // 兜底：万一 finished 没触发，也在片尾后收势
-    anim.timer = setTimeout(() => { if (tok === anim.token) stopAnim(); }, clip.duration * 1000 + 400);
+    anim.timer = setTimeout(() => { if (tok === anim.token) pendingAnimEnd = true; }, clip.duration * 1000 + 400);
   }
   renderAnimList();
   return { ok: true, source: 'vrma', name, duration_ms: Math.round(clip.duration * 1000), tracks: clip.tracks.length, loop: anim.loop };
@@ -2114,17 +2684,17 @@ function stopAnim() {
   const had = !!anim.current;
   anim.current = null;
   anim.curSource = null;
-  stopAction();
+  // VRMA：动作先别放，保持末帧，交给收势层一帧一帧接回静息；
+  // BVH（走流式覆盖）没有 mixer 动作，交给下面的 streamFade 权重退场。
+  if (anim.action) {
+    if (!startReturn(0.55)) releaseAction();
+  } else {
+    releaseAction();
+  }
   if (state.stream) {
-    const prev = state.stream;
-    const fade = fadeOutStream(prev);
-    if (fade) {
-      const tok = anim.token;
-      state.stream = fade;
-      setTimeout(() => { if (tok === anim.token) clearStreamNow(); }, 18 * 20 + 100);
-    } else {
-      clearStreamNow();
-    }
+    // 流式动作：权重在 applyStreamOverrides 里 1→0，退场后自动 clearStreamNow
+    streamFade.w = 1;
+    streamFade.dur = 0.45;
   }
   if (anim.walkWas !== undefined) walk.enabled = anim.walkWas;
   renderAnimList();
@@ -2194,7 +2764,7 @@ if (animBtnLoop) animBtnLoop.addEventListener('click', () => {
     // 切换循环立刻生效：重播当前动画
     const cur = anim.current, src = anim.curSource;
     anim.current = null;
-    stopAction(0.12);
+    stopAction();
     clearStreamNow();
     if (src === 'vrma') playVrma(cur); else playBvh(cur);
   }
@@ -2294,7 +2864,7 @@ window.pet.onCommand(async (msg) => {
       case 'life.enable': {
         state.life = msg.on !== false;
         if (!state.life) {
-          clearSettle();
+          clearReturn();
           for (const [k, n] of NORM) { const r = NORM_REST.get(k); if (r) n.quaternion.copy(r); }
         }
         return reply(true, { life: state.life });
@@ -2386,7 +2956,11 @@ window.pet.onCommand(async (msg) => {
           fpsLimit: Number(patch.fpsLimit ?? settings.fpsLimit),
           alwaysOnTop: !!(patch.alwaysOnTop ?? settings.alwaysOnTop),
           followMouse: !!(patch.followMouse ?? settings.followMouse),
-          walk: !!(patch.walk ?? settings.walk)
+          handFollow: !!(patch.handFollow ?? settings.handFollow),
+          walk: !!(patch.walk ?? settings.walk),
+          windowSit: !!(patch.windowSit ?? settings.windowSit),
+          edgeHang: !!(patch.edgeHang ?? settings.edgeHang),
+          lieWhileSit: !!(patch.lieWhileSit ?? settings.lieWhileSit)
         });
         wheelScale = settings.scale;
         applyZoom(settings.scale);

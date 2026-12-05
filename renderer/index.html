@@ -35,7 +35,10 @@
       font-size: 12px; display: none;
     }
     #panel.show { display: block; }
-    #panel h1 { margin: 0 0 10px; font-size: 13px; font-weight: 600; letter-spacing: .5px; color: #cfd6ff; }
+    #panel h1 { margin: 0 0 10px; font-size: 13px; font-weight: 600; letter-spacing: .5px; color: #cfd6ff;
+      display: flex; justify-content: space-between; align-items: center; }
+    #panel h1 span { color: #6f7891; font-weight: 400; font-size: 11px; cursor: pointer; }
+    #panel h1 span:hover { color: #e9ecf7; }
     .row { margin-bottom: 9px; }
     .row label { display: flex; justify-content: space-between; align-items: center; color: #aab2c8; margin-bottom: 3px; }
     .row input[type=range] { width: 100%; height: 16px; accent-color: #7c8cff; }
@@ -211,7 +214,7 @@
   </div>
 
   <div id="panel">
-    <h1>MATE · WEB PET</h1>
+    <h1>MATE · WEB PET <span id="panel-close">关闭</span></h1>
     <div class="row">
       <label>角色大小 <span id="v-scale">1.00</span></label>
       <input id="s-scale" type="range" min="0.5" max="2" step="0.01" />
@@ -235,7 +238,19 @@
       <label>视线跟随鼠标 <input id="s-follow" type="checkbox" /></label>
     </div>
     <div class="row">
+      <label>手部跟随光标 <input id="s-handfollow" type="checkbox" /></label>
+    </div>
+    <div class="row">
       <label>自己在桌面上走动 <input id="s-walk" type="checkbox" /></label>
+    </div>
+    <div class="row">
+      <label>靠近窗口能坐上去 <input id="s-sit" type="checkbox" /></label>
+    </div>
+    <div class="row">
+      <label>屏幕左右边缘能挂 <input id="s-hang" type="checkbox" /></label>
+    </div>
+    <div class="row">
+      <label>坐久了会躺下 <input id="s-lie" type="checkbox" /></label>
     </div>
     <div class="row">
       <label>模型路径</label>
