@@ -54,6 +54,32 @@ public static class PetWinScan
         return GetWindowRect(h, out r);
     }
 
+    public static void Run(int intervalMs, int excludePid)
+    {
+        // 循环放在 C# 线程里：PowerShell 的 while + Start-Sleep 每轮有 ~100ms 语句开销，
+        // 30ms 间隔根本跑不出来（实测只有 8.6 行/秒），跟随就永远是拖尾的。
+        var th = new System.Threading.Thread(() =>
+        {
+            // 直接写标准输出字节流：PowerShell 会把 [Console]::Out 包成自己的 TextWriter，
+            // 从后台线程高频写会被它缓冲/丢帧（实测 32ms 一拍，外面只收到 10 行/秒）
+            var os = Console.OpenStandardOutput();
+            var enc = new UTF8Encoding(false);
+            while (true)
+            {
+                try
+                {
+                    var bytes = enc.GetBytes(Scan(excludePid) + "\n");
+                    os.Write(bytes, 0, bytes.Length);
+                    os.Flush();
+                }
+                catch { }
+                System.Threading.Thread.Sleep(intervalMs);
+            }
+        });
+        th.IsBackground = true;
+        th.Start();
+    }
+
     public static string Scan(int excludePid)
     {
         var sb = new StringBuilder(4096);
@@ -86,8 +112,5 @@ public static class PetWinScan
 Add-Type -TypeDefinition $src -Language CSharp | Out-Null
 
 $out = [Console]::Out
-while ($true) {
-  try { $out.WriteLine([PetWinScan]::Scan($ExcludePid)) } catch { }
-  $out.Flush()
-  Start-Sleep -Milliseconds $IntervalMs
-}
+[PetWinScan]::Run($IntervalMs, $ExcludePid)
+while ($true) { Start-Sleep -Seconds 5 }

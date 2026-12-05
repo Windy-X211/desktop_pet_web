@@ -545,23 +545,51 @@ ipcMain.handle('window-bounds', () => {
 });
 
 /* ---------------- 窗口矩形扫描（坐窗口用） ----------------
- * Electron 没有 EnumWindows，用一个常驻 PowerShell 子进程（tools/win_rects.ps1）
- * 只读枚举顶层窗口矩形、JSON-lines 打回来；失败就当作「不支持坐窗口」，不影响别的功能。
+ * Electron 没有 EnumWindows，用一个常驻子进程只读枚举顶层窗口矩形、JSON-lines 打回来。
+ * 首选 tools/winscan.exe（C# 独立进程，实测 30ms 一拍稳定 32 行/秒）；
+ * 没有 csc 编译不了时退回 tools/win_rects.ps1（PowerShell 宿主会把 stdout 缓冲成 ~9 行/秒，只能凑合）。
+ * 失败就当作「不支持坐窗口」，不影响别的功能。
  */
 let rectProc = null;
 let rectCache = { t: 0, wins: [] };
 let rectBuf = '';
 let rectRestartAt = 0;
 let rectStartAt = 0;
+let rectExeReady = null;   // null=未检查 true=可用 false=退回 ps1
+
+const CSC = 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe';
+
+function ensureWinScanExe() {
+  const cs = path.join(ROOT, 'tools', 'winscan_src.cs');
+  const exe = path.join(ROOT, 'tools', 'winscan.exe');
+  if (!fs.existsSync(cs)) return null;
+  // 源码比 exe 新（改过过滤条件）就重编；没有 csc 就退回脚本
+  if (fs.existsSync(exe) && fs.statSync(exe).mtimeMs >= fs.statSync(cs).mtimeMs) return exe;
+  if (!fs.existsSync(CSC)) { log('[rects] 没有 csc，退回 win_rects.ps1（节拍会掉到 ~9 行/秒）'); return null; }
+  try {
+    const r = require('child_process').spawnSync(CSC,
+      ['/nologo', '/target:exe', '/optimize+', '/out:' + exe, cs], { windowsHide: true, encoding: 'utf8' });
+    if (r.status === 0 && fs.existsSync(exe)) { log('[rects] 已编译 winscan.exe'); return exe; }
+    log('[rects] csc 编译失败 ' + String(r.stderr || r.stdout || '').slice(0, 200));
+  } catch (e) { log('[rects] csc 调用失败 ' + e.message); }
+  return null;
+}
 
 function startRectScan() {
   if (rectProc) return;
+  if (rectExeReady === null) rectExeReady = ensureWinScanExe();
+  const exe = rectExeReady;
   const script = path.join(ROOT, 'tools', 'win_rects.ps1');
-  if (!fs.existsSync(script)) { log('[rects] script missing'); return; }
+  let cmd, args;
+  if (exe) {
+    cmd = exe;
+    args = ['30', String(process.pid)];
+  } else if (fs.existsSync(script)) {
+    cmd = 'powershell.exe';
+    args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-IntervalMs', '30', '-ExcludePid', String(process.pid)];
+  } else { log('[rects] script missing'); return; }
   try {
-    rectProc = spawn('powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-IntervalMs', '80', '-ExcludePid', String(process.pid)],
-      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    rectProc = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (e) {
     log('[rects] spawn failed ' + e.message);
     rectProc = null;
@@ -578,7 +606,11 @@ function startRectScan() {
       if (!line) continue;
       try {
         const j = JSON.parse(line);
-        if (Array.isArray(j.wins)) rectCache = j;
+        if (Array.isArray(j.wins)) {
+          rectCache = j;
+          // 主动推给渲染进程：拉取模式每帧最多多等 70ms，跟手全靠这条推送
+          if (win && !win.isDestroyed()) win.webContents.send('win-rects', rectCache);
+        }
       } catch (_) {}
     }
   });
@@ -589,7 +621,10 @@ function startRectScan() {
   rectProc.on('exit', (code) => {
     log('[rects] exit ' + code);
     if (Date.now() - rectStartAt < 2500 && code !== 0) {
-      log('[rects] 脚本立即退出：优先怀疑 tools/win_rects.ps1 少了 UTF-8 BOM（Windows PowerShell 5.1 会按 GBK 解析中文注释并报语法错）');
+      log(exe
+        ? '[rects] winscan.exe 立即退出，下次改为退回 PowerShell 版'
+        : '[rects] 脚本立即退出：优先怀疑 tools/win_rects.ps1 少了 UTF-8 BOM（Windows PowerShell 5.1 会按 GBK 解析中文注释并报语法错）');
+      if (exe) rectExeReady = false;
     }
     rectProc = null;
     rectCache = { t: 0, wins: [] };

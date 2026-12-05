@@ -12,3 +12,5 @@ userdata/
 _runtime.json
 
 .pytest_cache/
+# 编译产物（main.js 首次运行会用 csc 自动编译）
+tools/winscan.exe

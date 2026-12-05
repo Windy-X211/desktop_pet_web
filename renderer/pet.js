@@ -828,6 +828,7 @@ const seat = {
   rel: { dx: 0 },
   lastRect: null,
   miss: 0,
+  geomAt: 0,
   debug: null,
   sitAt: 0
 };
@@ -981,9 +982,10 @@ function applySeatPosition(ms) {
     ty = (seat.edge.y - SEAT.liftM * ppm) - h.y;
   }
   try {
-    // 落座本来就有「坐下去」的落差，距离越远缓动越久，别一帧瞬移
+    // 跟随（ms=0）必须直给；真正的落座才用缓动，距离越远过渡越久
     const dist = Math.hypot(tx - b.x, ty - b.y);
-    window.pet.seatMove(Math.round(tx), Math.round(ty), Math.round(clamp(ms + dist * 0.28, ms, 380)));
+    const useMs = ms <= 0 ? 0 : Math.round(clamp(ms + dist * 0.28, ms, 380));
+    window.pet.seatMove(Math.round(tx), Math.round(ty), useMs);
   } catch (_) {}
 }
 
@@ -1034,6 +1036,42 @@ function dropDrag() {
   document.body.style.cursor = 'default';
 }
 
+/* 跟随：目标窗口挪了就按相对坐点重新落位。
+ * 推送模式下这里每 30ms 被叫一次，所以位移必须「直给」（ms=0），不再做缓动——
+ * 缓动叠在高频小位移上就是拖尾的全部来源。 */
+function syncSeatToTarget() {
+  if (seat.mode !== 'window') return false;
+  const r = seat.hwnd != null ? seat.rects.find((x) => x.id === seat.hwnd) : null;
+  if (!r) {
+    if (seat.rects.length && ++seat.miss >= 6) seatStand('target-gone');   // 30ms 一帧，6 帧≈180ms
+    return false;
+  }
+  seat.miss = 0;
+  const moved = !seat.lastRect || Math.abs(r.x - seat.lastRect.x) > 0.5 ||
+    Math.abs(r.y - seat.lastRect.y) > 0.5 || Math.abs(r.w - seat.lastRect.w) > 0.5;
+  if (!moved) return false;
+  seat.lastRect = { x: r.x, y: r.y, w: r.w, h: r.h };
+  seat.target = r;
+  seat.rel.dx = clamp(seat.rel.dx, 48, Math.max(48, r.w - 48));   // 窗口变窄时坐点别跑出边界
+  seat.edge = { x: clamp(r.x + seat.rel.dx, r.x + 48, r.x + r.w - 48), y: r.y };
+  applySeatPosition(0);
+  return true;
+}
+
+/* 主进程推到就立刻跟（比自己轮询少一整个节拍） */
+if (typeof window.pet?.onWinRects === 'function') {
+  window.pet.onWinRects((r) => {
+    if (!r || !Array.isArray(r.wins)) return;
+    seat.rects = r.wins;
+    seat.geomAt = performance.now();
+    syncSeatToTarget();
+    if (seat.mode === 'taskbar' && seat.area) {
+      const barY = seat.area.y + seat.area.height;
+      if (Math.abs(barY - seat.edge.y) > 0.5) { seat.edge.y = barY; applySeatPosition(0); }
+    }
+  });
+}
+
 /* 右键菜单 / 桥命令的兜底入口：附近找不到就直接说，找得到就坐 */
 function seatTry(force) {
   if (!state.ready) return 'not-ready';
@@ -1056,7 +1094,7 @@ function updateSeat(dt, now) {
 
   if (now >= seat.nextScanAt) {
     // 坐着的时候要跟着窗口走，扫描频率提到 ~14Hz；拖拽 15Hz；平时 8Hz
-    seat.nextScanAt = now + (seat.mode ? 70 : dragging ? 66 : 125);
+    seat.nextScanAt = now + (seat.mode ? 200 : dragging ? 66 : 125);   // 坐着时矩形靠推送，这里只刷 bounds/area
     refreshSeatGeom();
   }
   // 一条矩形都拿不到，八成是枚举器没起来（脚本编码坏了会直接退出）
@@ -1067,26 +1105,11 @@ function updateSeat(dt, now) {
 
   if (seat.mode) {
     if (!seat.positioned && seat.w > 0.85) { seat.positioned = true; applySeatPosition(200); }
-    // 跟着坐的那扇窗口走：它被拖动/改大小/换显示器时，我们只更新吸附点再重新落位
-    if (seat.mode === 'window') {
-      const r = seat.hwnd != null ? seat.rects.find((x) => x.id === seat.hwnd) : null;
-      if (!r) {
-        if (seat.rects.length && ++seat.miss >= 3) seatStand('target-gone');   // 连丢 3 帧才算没了，防止枚举抖动
-      } else {
-        seat.miss = 0;
-        const moved = !seat.lastRect || Math.abs(r.x - seat.lastRect.x) > 1 ||
-          Math.abs(r.y - seat.lastRect.y) > 1 || Math.abs(r.w - seat.lastRect.w) > 1;
-        if (moved) {
-          seat.lastRect = { x: r.x, y: r.y, w: r.w, h: r.h };
-          seat.target = r;
-          seat.rel.dx = clamp(seat.rel.dx, 48, Math.max(48, r.w - 48));   // 窗口变窄时坐点别跑出边界
-          seat.edge = { x: clamp(r.x + seat.rel.dx, r.x + 48, r.x + r.w - 48), y: r.y };
-          applySeatPosition(80);
-        }
-      }
-    } else if (seat.mode === 'taskbar' && seat.area) {
+    // 跟随的主路径是主进程推送（onWinRects），这里只做兜底：推送断了也还能跟
+    syncSeatToTarget();
+    if (seat.mode === 'taskbar' && seat.area) {
       const barY = seat.area.y + seat.area.height;
-      if (Math.abs(barY - seat.edge.y) > 1) { seat.edge.y = barY; applySeatPosition(80); }
+      if (Math.abs(barY - seat.edge.y) > 0.5) { seat.edge.y = barY; applySeatPosition(80); }
     }
     if (settings.lieWhileSit && !seat.lying && (seat.mode === 'window' || seat.mode === 'taskbar') &&
         performance.now() - seat.sitAt > SEAT.lieAfterMs) {
