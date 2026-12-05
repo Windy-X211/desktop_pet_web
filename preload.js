@@ -20,6 +20,8 @@ contextBridge.exposeInMainWorld('pet', {
   walkMove: (x) => ipcRenderer.send('walk-move', x),
   walkStop: () => ipcRenderer.invoke('walk-stop'),
   windowBounds: () => ipcRenderer.invoke('window-bounds'),
+  winRects: () => ipcRenderer.invoke('win-rects'),
+  seatMove: (x, y, ms) => ipcRenderer.invoke('seat-move', { x, y, ms }),
   onWalkEnd: (fn) => ipcRenderer.on('walk-end', (_e, info) => fn(info)),
   onCommand: (fn) => ipcRenderer.on('bridge-cmd', (_e, msg) => fn(msg)),
   reply: (msg) => ipcRenderer.send('bridge-reply', msg)

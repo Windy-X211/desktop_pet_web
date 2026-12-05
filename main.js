@@ -4,6 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const http = require('http');
 const net = require('net');
+const { spawn } = require('child_process');
 const { WebSocketServer } = require('ws');
 
 const ROOT = __dirname;
@@ -38,11 +39,15 @@ const DEFAULT_SETTINGS = {
   fpsLimit: 60,
   alwaysOnTop: config.alwaysOnTop !== false,
   followMouse: true,
+  handFollow: true,
   walk: true,
   model: config.model,
   modelDir: config.modelDir || '',
   animDir: config.animDir || 'E:\\3d-animations\\bvh_stream',
-  vrmaDir: config.vrmaDir || 'E:\\3d-animations\\vrma'
+  vrmaDir: config.vrmaDir || 'E:\\3d-animations\\vrma',
+  windowSit: true,
+  edgeHang: true,
+  lieWhileSit: false
 };
 function readSettings() {
   try { return Object.assign({}, DEFAULT_SETTINGS, JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8'))); }
@@ -111,10 +116,25 @@ function listAnims() {
     if (f.startsWith('_')) continue;
     try {
       const j = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+      const id = path.basename(f, '.json');
+      /* 模型无关格式（srcquat）：没有 params/values，帧数据在渲染端按当前模型现算 */
+      if (j.format === 'srcquat') {
+        if (!Array.isArray(j.bones) || !Array.isArray(j.local)) continue;
+        items.push({
+          id,
+          name: j.name || id,
+          file: f,
+          frames: j.frame_count || j.local.length,
+          duration_ms: Math.round(j.duration_ms || (j.local.length * (j.interval_ms || 33))),
+          bones: j.bones.length,
+          adaptive: true
+        });
+        continue;
+      }
       if (!Array.isArray(j.params) || !Array.isArray(j.values)) continue;
       items.push({
-        id: path.basename(f, '.json'),
-        name: j.name || path.basename(f, '.json'),
+        id,
+        name: j.name || id,
         file: f,
         frames: j.frame_count || j.values.length,
         duration_ms: Math.round(j.duration_ms || (j.values.length * (j.interval_ms || 33))),
@@ -524,6 +544,87 @@ ipcMain.handle('window-bounds', () => {
   return { bounds: b, workArea: area };
 });
 
+/* ---------------- 窗口矩形扫描（坐窗口用） ----------------
+ * Electron 没有 EnumWindows，用一个常驻 PowerShell 子进程（tools/win_rects.ps1）
+ * 只读枚举顶层窗口矩形、JSON-lines 打回来；失败就当作「不支持坐窗口」，不影响别的功能。
+ */
+let rectProc = null;
+let rectCache = { t: 0, wins: [] };
+let rectBuf = '';
+let rectRestartAt = 0;
+
+function startRectScan() {
+  if (rectProc) return;
+  const script = path.join(ROOT, 'tools', 'win_rects.ps1');
+  if (!fs.existsSync(script)) { log('[rects] script missing'); return; }
+  try {
+    rectProc = spawn('powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-IntervalMs', '110', '-ExcludePid', String(process.pid)],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    log('[rects] spawn failed ' + e.message);
+    rectProc = null;
+    return;
+  }
+  rectProc.stdout.setEncoding('utf8');
+  rectProc.stdout.on('data', (d) => {
+    rectBuf += d;
+    let i;
+    while ((i = rectBuf.indexOf('\n')) >= 0) {
+      const line = rectBuf.slice(0, i).trim();
+      rectBuf = rectBuf.slice(i + 1);
+      if (!line) continue;
+      try {
+        const j = JSON.parse(line);
+        if (Array.isArray(j.wins)) rectCache = j;
+      } catch (_) {}
+    }
+  });
+  rectProc.stderr.on('data', (d) => {
+    const s = String(d).trim();
+    if (s) log('[rects] ' + s.slice(0, 200));
+  });
+  rectProc.on('exit', (code) => {
+    log('[rects] exit ' + code);
+    rectProc = null;
+    rectCache = { t: 0, wins: [] };
+    rectRestartAt = Date.now() + 3000;   // 脚本改坏时别疯狂重启
+  });
+  rectProc.on('error', (e) => { log('[rects] ' + e.message); rectProc = null; });
+}
+
+function stopRectScan() {
+  if (!rectProc) return;
+  try { rectProc.kill(); } catch (_) {}
+  rectProc = null;
+}
+
+ipcMain.handle('win-rects', () => ({ t: rectCache.t, wins: rectCache.wins || [] }));
+
+/* 吸附定位：把窗口缓动到目标坐标（对应原版 snapSmoothingTime = 0.12s） */
+let seatTimer = null;
+ipcMain.handle('seat-move', (_e, o) => {
+  if (!win || win.isDestroyed()) return { ok: false, error: 'no window' };
+  const x = Math.round(Number(o && o.x));
+  const y = Math.round(Number(o && o.y));
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return { ok: false, error: 'bad target' };
+  const ms = Math.max(0, Math.min(800, Number(o && o.ms) || 0));
+  if (seatTimer) { clearInterval(seatTimer); seatTimer = null; }
+  const b = win.getBounds();
+  if (ms === 0) { win.setPosition(x, y); return { ok: true, to: { x, y } }; }
+  const t0 = Date.now();
+  const step = () => {
+    if (!win || win.isDestroyed()) { clearInterval(seatTimer); seatTimer = null; return; }
+    const k = Math.min(1, (Date.now() - t0) / ms);
+    const e = 1 - Math.pow(1 - k, 3);
+    win.setPosition(Math.round(b.x + (x - b.x) * e), Math.round(b.y + (y - b.y) * e));
+    if (k >= 1) { clearInterval(seatTimer); seatTimer = null; }
+  };
+  seatTimer = setInterval(step, 16);
+  step();
+  return { ok: true, to: { x, y }, ms };
+});
+
 /* ---------------- 桥：WebSocket + 裸 TCP（JSON-lines） ---------------- */
 async function handle(cmd) {
   const name = cmd.cmd || cmd.type;
@@ -643,6 +744,12 @@ app.whenReady().then(async () => {
   await startStaticServer();
     createWindow();
   startBridge();
+  if (settings.windowSit !== false) startRectScan();
+  // 枚举器意外退出后自愈（改脚本调试期间最多 3s 一次重启）
+  setInterval(() => {
+    if (settings.windowSit === false) { stopRectScan(); return; }
+    if (!rectProc && Date.now() >= rectRestartAt) startRectScan();
+  }, 5000);
 
   if (process.env.PET_SELFTEST === '1') {
     setTimeout(runSelfTest, 9000);
@@ -673,6 +780,7 @@ async function runSelfTest() {
 }
 
 app.on('window-all-closed', () => app.quit());
+app.on('before-quit', () => { stopRectScan(); if (seatTimer) { clearInterval(seatTimer); seatTimer = null; } });
 
 
 
