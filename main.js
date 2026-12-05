@@ -608,7 +608,6 @@ function startRectScan() {
         const j = JSON.parse(line);
         if (Array.isArray(j.wins)) {
           rectCache = j;
-          followTick(j.wins);          // 同一拍里先跟，再通知渲染进程
           // 主动推给渲染进程：拉取模式每帧最多多等 70ms，跟手全靠这条推送
           if (win && !win.isDestroyed()) win.webContents.send('win-rects', rectCache);
         }
@@ -792,48 +791,8 @@ ipcMain.handle('shape', (_e, m) => {
   return { ok: true, rects, bounds: win.getBounds() };
 });
 
-/* ---------------- 藏身跟随：主进程直接平移窗口 ----------------
- * 走渲染进程要绕一圈（主→渲染→主），至少多一整帧，窗口一拖就明显掉队。
- * 这里在拿到窗口矩形的同一拍里直接平移自己 —— 纯平移，形状区域不用重算，
- * 目标窗口走多快就跟多快。 */
-let followHwnd = 0;
-let followSide = -1;
-let followRef = null;          // 上一拍的锚点坐标（屏幕）
-
-function followAnchor(r) {
-  return { x: followSide > 0 ? r.x + r.w : r.x, y: r.y };
-}
-
-ipcMain.handle('peek-follow', (_e, m) => {
-  const hwnd = m && m.hwnd ? Number(m.hwnd) : 0;
-  if (hwnd !== followHwnd) { followRef = null; }
-  followHwnd = hwnd;
-  if (Number.isFinite(Number(m && m.side))) followSide = Number(m.side) < 0 ? -1 : 1;
-  if (hwnd) {
-    const r = (rectCache.wins || []).find((w) => w.id === hwnd);
-    if (r) followRef = followAnchor(r);
-  }
-  return { ok: true, follow: followHwnd, side: followSide, ref: followRef };
-});
-
-function followTick(wins) {
-  if (!followHwnd || !win || win.isDestroyed()) return;
-  const r = (wins || []).find((w) => w.id === followHwnd);
-  if (!r) return;
-  const a = followAnchor(r);
-  if (!followRef) { followRef = a; return; }
-  const dx = a.x - followRef.x, dy = a.y - followRef.y;
-  if (!dx && !dy) return;
-  followRef = a;
-  // 正在做姿态位移（绝对坐标插值）：把锚点也一起挪，别和缓动打架
-  if (seatAnim) { seatAnim.bx += dx; seatAnim.by += dy; seatAnim.tx += dx; seatAnim.ty += dy; return; }
-  const b = win.getBounds();
-  win.setPosition(b.x + dx, b.y + dy);
-}
-
 /* 吸附定位：把窗口缓动到目标坐标（对应原版 snapSmoothingTime = 0.12s） */
 let seatTimer = null;
-let seatAnim = null;           // {bx, by, tx, ty, ms, t0}
 ipcMain.handle('seat-move', (_e, o) => {
   if (!win || win.isDestroyed()) return { ok: false, error: 'no window' };
   const x = Math.round(Number(o && o.x));
@@ -841,19 +800,16 @@ ipcMain.handle('seat-move', (_e, o) => {
   if (!Number.isFinite(x) || !Number.isFinite(y)) return { ok: false, error: 'bad target' };
   const ms = Math.max(0, Math.min(800, Number(o && o.ms) || 0));
   if (seatTimer) { clearInterval(seatTimer); seatTimer = null; }
-  seatAnim = null;
   const b = win.getBounds();
   if (ms === 0) { win.setPosition(x, y); if (shapeCut) applyShapeNow(); return { ok: true, to: { x, y } }; }
-  seatAnim = { bx: b.x, by: b.y, tx: x, ty: y, ms, t0: Date.now() };
+  const t0 = Date.now();
   const step = () => {
-    if (!win || win.isDestroyed()) { clearInterval(seatTimer); seatTimer = null; seatAnim = null; return; }
-    const a = seatAnim;
-    if (!a) { clearInterval(seatTimer); seatTimer = null; return; }
-    const k = Math.min(1, (Date.now() - a.t0) / a.ms);
+    if (!win || win.isDestroyed()) { clearInterval(seatTimer); seatTimer = null; return; }
+    const k = Math.min(1, (Date.now() - t0) / ms);
     const e = 1 - Math.pow(1 - k, 3);
-    win.setPosition(Math.round(a.bx + (a.tx - a.bx) * e), Math.round(a.by + (a.ty - a.by) * e));
+    win.setPosition(Math.round(b.x + (x - b.x) * e), Math.round(b.y + (y - b.y) * e));
     if (shapeCut) applyShapeNow();      // 窗口挪到哪，裁剪区就跟到哪
-    if (k >= 1) { clearInterval(seatTimer); seatTimer = null; seatAnim = null; }
+    if (k >= 1) { clearInterval(seatTimer); seatTimer = null; }
   };
   seatTimer = setInterval(step, 16);
   step();
