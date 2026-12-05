@@ -447,6 +447,221 @@ const ACTIONS = {
   }
 };
 
+/* ============================ 躺姿 / 坐姿库（预研，暂不接 seat） ============================
+ * 现状问题：坐窗口只有一套静态躺姿（hips z=88 + 双腿伸直），坐姿也只有 4 组死角度，
+ * 中间没有任何"活"的运动，所以看着像块板。这里按身体关系重做一套，8 组：
+ *   正躺 / 仰躺摊开 / 仰躺晃腿 / 侧躺撑头 / 侧蜷 + 坐边晃腿 / 抱膝摇 / 后撑一条腿垂。
+ *
+ * 设计依据（都是本文件里已经验证过的轴向，不靠猜）：
+ *   1) 躺下必须转髋：normalized hips 的 Z 轴是屏幕平面内的旋转，+88 → 头朝左、面朝镜头（seatPose 的躺姿同源）。
+ *      侧躺留 76~82 给肩肘让支撑余量，正躺才用 88~90。
+ *   2) 躺着的腿不能伸直贴死：膝盖常驻 10~35° 屈曲，脚踝放松（foot 取负 = 脚尖朝外），否则一条直线一眼假。
+ *   3) 长驻姿态自带低频运动：呼吸 ≈5s 一拍、晃腿 ≈7s 一轮、重心轻晃 ≈8~10s 一次，全部用 sin(2πkt) 收尾，
+ *      t=0 与 t=1 姿态重合，可以直接 loop。
+ *   4) 每条带 anchor（接触骨骼 / 抬升量 / 头朝向），留给后面接 seat 定位用；现在没有任何代码消费它。
+ *
+ * 注意：这些只挂到动作库上，不进 IDLE_POOL，seatPose() / SIT_POSES 一行没动。
+ */
+const POSE_LIB = {
+  /* 1. 正躺：笔直躺着，双手放身侧，只有呼吸起伏 */
+  lieStraight: {
+    dur: 32,
+    anchor: { bone: 'hips', liftM: 0.13, head: 'left' },
+    pose(t) {
+      const br = Math.sin(t * Math.PI * 12);          // 6 拍 / 32s ≈ 5.3s 一次呼吸
+      return {
+        hips: [0, 0, 88],
+        spine: [-2 + br * 1.2, 0, 0],
+        chest: [br * 1.0, 0, 0],
+        neck: [-1, 0, -2],
+        head: [-5 + br * 0.6, 0, -3],
+        leftUpperLeg: [-7, 0, 3], rightUpperLeg: [-5, 0, -3],
+        leftLowerLeg: [12, 0, 0], rightLowerLeg: [10, 0, 0],
+        leftFoot: [-8, 0, 0], rightFoot: [-8, 0, 0],
+        leftLowerArm: [-6, 0, 0], rightLowerArm: [-6, 0, 0]
+      };
+    },
+    armSwing: { left: 2, right: 2 },
+    armRaise: { left: 8, right: 6 }
+  },
+
+  /* 2. 仰躺摊开：大字型，一手一腿摊着，另一条膝盖支起来 */
+  lieSprawl: {
+    dur: 34,
+    anchor: { bone: 'hips', liftM: 0.13, head: 'left' },
+    morphs: { relaxed: 0.35 },
+    pose(t) {
+      const br = Math.sin(t * Math.PI * 12);
+      const drift = Math.sin(t * Math.PI * 4);        // ≈8.5s 一次轻微翻身
+      return {
+        hips: [0, 0, 90],
+        spine: [-1 + br * 1.2, 0, drift * 1.0],
+        chest: [br * 1.0, 0, drift * 0.8],
+        neck: [0, 5, -2],
+        head: [-4 + br * 0.5, 6 + drift * 3, -4],
+        leftUpperLeg: [-10, 0, 7], rightUpperLeg: [4, 0, -9],
+        leftLowerLeg: [16, 0, 0], rightLowerLeg: [30 + br * 2, 0, 0],
+        leftFoot: [-9, 0, 0], rightFoot: [6, 0, 0],
+        leftLowerArm: [-8, 0, 0], rightLowerArm: [-10, 0, 0]
+      };
+    },
+    armSwing: { left: -4, right: 6 },
+    armRaise: { left: 52, right: 38 }
+  },
+
+  /* 3. 仰躺晃腿：两条腿交替摆动，脚踝跟着放松晃 */
+  lieKick: {
+    dur: 22,
+    anchor: { bone: 'hips', liftM: 0.13, head: 'left' },
+    pose(t) {
+      const p = t * Math.PI * 6;                      // 3 轮 / 22s ≈ 7.3s 一轮
+      const l = Math.sin(p), r = Math.sin(p + Math.PI);
+      const br = Math.sin(t * Math.PI * 12);
+      return {
+        hips: [0, 0, 87],
+        spine: [-2 + br, 0, 0],
+        chest: [br * 0.8, 0, l * 1.2],
+        neck: [0, -2, 0],
+        head: [-5, -5 + l * 2, -2],
+        leftUpperLeg: [-16 + l * 16, 0, 4],
+        rightUpperLeg: [-16 + r * 16, 0, -4],
+        leftLowerLeg: [20 + Math.max(0, l) * 28, 0, 0],
+        rightLowerLeg: [20 + Math.max(0, r) * 28, 0, 0],
+        leftFoot: [-4 - l * 10, 0, 0],
+        rightFoot: [-4 - r * 10, 0, 0],
+        leftLowerArm: [-10, 0, 0], rightLowerArm: [-10, 0, 0]
+      };
+    },
+    armSwing: { left: -6, right: 4 },
+    armRaise: { left: 26, right: 20 }
+  },
+
+  /* 4. 侧躺撑头：近头侧那只手肘撑起来托着头，另一只手搭在腰上，双腿叠着微屈 */
+  liePropHead: {
+    dur: 30,
+    anchor: { bone: 'hips', liftM: 0.16, head: 'left' },
+    morphs: { relaxed: 0.3 },
+    pose(t) {
+      const br = Math.sin(t * Math.PI * 12);
+      const tilt = Math.sin(t * Math.PI * 3);         // ≈10s 一次重心轻晃
+      return {
+        hips: [0, 0, 76],
+        spine: [-8 + br * 1.0, 0, 4],
+        chest: [-4 + br * 0.8, 0, 3],
+        neck: [-2, 4, -3],
+        head: [-4 + tilt * 1.5, 6, -6],
+        leftUpperLeg: [-44, 0, 6], rightUpperLeg: [-34, 0, -2],
+        leftLowerLeg: [58, 0, 0], rightLowerLeg: [46, 0, 0],
+        leftFoot: [-10, 0, 0], rightFoot: [-12, 0, 0],
+        /* 撑头手（模型右手，屏幕左侧那只）：上臂外展撑住，肘收回把掌根送到脸侧 */
+        rightLowerArm: [-118 + br * 2, 0, -8],
+        /* 另一只手搭在腰胯上 */
+        leftLowerArm: [-48, 0, 0]
+      };
+    },
+    armSwing: { left: 10, right: -14 },
+    armRaise: { left: 12, right: 64 }
+  },
+
+  /* 5. 侧蜷：缩成一团，膝盖收到胸前，呼吸放慢（以后接睡眠用得上） */
+  lieCurl: {
+    dur: 26,
+    anchor: { bone: 'hips', liftM: 0.12, head: 'left' },
+    pose(t) {
+      const br = Math.sin(t * Math.PI * 8);           // ≈6.5s 一次呼吸
+      return {
+        hips: [0, 0, 80],
+        spine: [10 + br * 0.8, 0, 2],
+        chest: [8 + br * 0.6, 0, 1],
+        neck: [6, 4, -2],
+        head: [8 + br * 0.4, 6, -4],
+        leftUpperLeg: [-76, 0, 4], rightUpperLeg: [-66, 0, -2],
+        leftLowerLeg: [86, 0, 0], rightLowerLeg: [74, 0, 0],
+        leftFoot: [-14, 0, 0], rightFoot: [-14, 0, 0],
+        leftLowerArm: [-62, 0, 0], rightLowerArm: [-70, 0, 0]
+      };
+    },
+    armSwing: { left: 14, right: 16 },
+    armRaise: { left: 4, right: 4 }
+  },
+
+  /* 6. 坐边晃腿：手撑在身后，双腿垂下去前后晃，脚跟放松 */
+  sitEdgeSwing: {
+    dur: 24,
+    anchor: { bone: 'hips', liftM: 0.05, head: 'front' },
+    pose(t) {
+      const p = t * Math.PI * 6;                      // 3 轮 / 24s ≈ 8s 一轮
+      const l = Math.sin(p), r = Math.sin(p + Math.PI);
+      const br = Math.sin(t * Math.PI * 12);
+      return {
+        spine: [-4 + br * 1.0, 0, 0],
+        chest: [-2 + br * 0.8, 0, 0],
+        neck: [0, 3, 0],
+        head: [-2, 5 + l * 2, 2],
+        leftUpperLeg: [-84 + l * 16, 0, 3],
+        rightUpperLeg: [-84 + r * 16, 0, -3],
+        leftLowerLeg: [84 - l * 22, 0, 0],
+        rightLowerLeg: [84 - r * 22, 0, 0],
+        leftFoot: [-6 - l * 10, 0, 0],
+        rightFoot: [-6 - r * 10, 0, 0],
+        leftLowerArm: [-10, 0, 0], rightLowerArm: [-10, 0, 0]
+      };
+    },
+    armSwing: { left: -26, right: -26 },
+    armRaise: { left: 12, right: 12 }
+  },
+
+  /* 7. 抱膝摇：抱着膝盖前后轻摇 */
+  sitKneesHug: {
+    dur: 20,
+    anchor: { bone: 'hips', liftM: 0.05, head: 'front' },
+    pose(t) {
+      const rock = Math.sin(t * Math.PI * 4);         // 5s 一次前后摇
+      const br = Math.sin(t * Math.PI * 8);
+      return {
+        hips: [4 + rock * 2.5, 0, 0],
+        spine: [10 + rock * 3, 0, 0],
+        chest: [7 + rock * 2 + br * 0.8, 0, 0],
+        neck: [3, 0, 0],
+        head: [4 + rock * 1.5, 0, 1],
+        leftUpperLeg: [-104, 0, 4], rightUpperLeg: [-104, 0, -4],
+        leftLowerLeg: [112, 0, 0], rightLowerLeg: [112, 0, 0],
+        leftFoot: [4, 0, 0], rightFoot: [4, 0, 0],
+        leftLowerArm: [-54, 0, 0], rightLowerArm: [-54, 0, 0]
+      };
+    },
+    armSwing: { left: 24, right: 24 },
+    armRaise: { left: 6, right: 6 }
+  },
+
+  /* 8. 后撑坐：两条胳膊撑在身后，一条腿屈着踩边，另一条垂下来晃 */
+  sitLeanBack: {
+    dur: 28,
+    anchor: { bone: 'hips', liftM: 0.06, head: 'front' },
+    pose(t) {
+      const br = Math.sin(t * Math.PI * 12);
+      const sw = Math.sin(t * Math.PI * 4);           // ≈7s 一次晃腿
+      return {
+        spine: [-9 + br * 1.0, 0, 0],
+        chest: [-5 + br * 0.8, 0, 0],
+        neck: [2, -3, 0],
+        head: [0, -5, 3],
+        leftUpperLeg: [-70, 0, 8],
+        leftLowerLeg: [44, 0, 0],
+        leftFoot: [-12, 0, 0],
+        rightUpperLeg: [-88 + sw * 10, 0, -3],
+        rightLowerLeg: [88 - sw * 12, 0, 0],
+        rightFoot: [-4 - sw * 8, 0, 0],
+        leftLowerArm: [-14, 0, 0], rightLowerArm: [-14, 0, 0]
+      };
+    },
+    armSwing: { left: -34, right: -30 },
+    armRaise: { left: 16, right: 14 }
+  }
+};
+Object.assign(ACTIONS, POSE_LIB);
+const POSE_LIB_NAMES = Object.keys(POSE_LIB);
+
 /* 19 组待机：原版 totalIdleAnimations = 18 组（PET_IDLE / PET_IDLE_2..15 / NON_1 / CUSTOM_DANCE），
  * 仓库那堆 Unity 肌肉曲线没法直接转（见 .me 说明），这里按同样的「件数 + 12s 间隔 + 3s 过渡」补齐 */
 const IDLE_POOL = [
@@ -1096,8 +1311,8 @@ const PEEK = {
   hideMs: [4500, 9000],// 藏多久冒一次头
   outMs: 1600,         // 露头停多久
   band: 56,            // 髋离边多少以内算「靠在边上」
-  gripInset: 8,        // 藏着时双手离边线内侧多少 px（贴在线上）
-  outShift: 0.9        // 露头时双手往里挪几「半身宽」（上身整个出来）
+  hideInset: 0.22,     // 藏着时头心在边线内侧几「半身宽」（≈半个脑袋，刚好探头）
+  outInset: 0.95       // 露头时头心挪到边线内侧多少
 };
 
 const peek = {
@@ -1112,6 +1327,10 @@ const peek = {
   nearFrom: 0,
   cooldownUntil: 0,
   positioned: false,
+  checked: false,
+  half: 0,
+  yaw: 0,
+  posAt: 0,
   debug: null
 };
 
@@ -1122,8 +1341,19 @@ function bodyHalfPx() {
   return d > 10 ? d * 0.75 : 110;
 }
 
+/* 藏身不能依赖 sit 那套几何缓存（settings.windowSit 关掉时它根本不刷新），
+ * 拿不到就用浏览器给的屏幕坐标兜底 —— 否则表现就是「点了没反应、没吸附」。 */
+function peekBounds() {
+  return seat.bounds || { x: window.screenX, y: window.screenY, w: window.innerWidth, h: window.innerHeight };
+}
+function peekArea() {
+  if (seat.area) return seat.area;
+  const s = window.screen || {};
+  return { x: 0, y: 0, width: s.availWidth || window.innerWidth, height: s.availHeight || window.innerHeight };
+}
+
 function findPeekAnchor() {
-  const b = seat.bounds, area = seat.area, hip = boneScreen('hips');
+  const b = peekBounds(), area = peekArea(), hip = boneScreen('hips');
   if (!b || !area || !hip) return null;
   const hx = b.x + hip.x;
   const top = b.y, bottom = b.y + window.innerHeight;
@@ -1150,46 +1380,48 @@ function syncPeekToTarget() {
   if (Math.abs(ax - peek.anchorX) > 0.5) { peek.anchorX = ax; applyPeekPosition(0); }
 }
 
-/* 定位锚点改成「两只手的中点」：手要贴在竖着的边线上，
- * 身体歪出去多少由姿态决定，不再用髋去猜。 */
+/* 定位：锚点是「头」。
+ * 藏身时头只进去一点点（半个脑袋在边线内侧），身体侧着退在边外；
+ * 露头时头往里挪一大截，上身跟着出来。 */
 function applyPeekPosition(ms) {
-  const b = seat.bounds;
-  if (!b) return;
-  const l = boneScreen('leftHand'), r = boneScreen('rightHand');
-  const handX = l && r ? (l.x + r.x) * 0.5 : (l || r || boneScreen('hips') || {}).x;
-  if (handX == null) return;
-  const half = bodyHalfPx();
-  const inward = -peek.side;                                  // 屏幕内侧方向
-  const d = peek.phase === 'out' ? PEEK.outShift * half : PEEK.gripInset;   // 手离边线多远（往里为正）
-  const tx = (peek.anchorX + inward * d) - handX;
-  try { window.pet.seatMove(Math.round(tx), Math.round(b.y), ms == null ? 240 : ms); } catch (_) {}
+  const b = peekBounds();
+  const hd = boneScreen('head');
+  if (!b || !hd) return;
+  const half = peek.half || bodyHalfPx();
+  const inward = -peek.side;
+  const d = peek.phase === 'out' ? PEEK.outInset * half : PEEK.hideInset * half;
+  const tx = (peek.anchorX + inward * d) - hd.x;
+  try { window.pet.seatMove(Math.round(tx), Math.round(b.y), ms == null ? 420 : ms); } catch (_) {}
 }
 
-/* 藏身姿势：整个人歪向内、双手举高沿着竖边线抓，头再往里探
- * 绕 Z 轴正角把头顶推向 -X，所以「朝屏幕内侧歪」= inward 取反再乘角度。 */
+/* 藏身姿势 = 「侧身躲在墙后，探头」：
+ *   1) 整个模型转到 ±90°（侧身），身体的厚度方向贴着边线，退到边外的只是一条窄边；
+ *   2) 上身沿朝向（= 往屏内）前倾，头就探过边线；
+ *   3) 头再往回扭一大截对着观众，看得到脸；
+ *   4) 靠边那只手撑/抓在边线上，另一只手垂着。
+ * 这里的 X 旋转是骨骼自身的前后弯，和模型的世界朝向无关，所以侧身之后依然成立。 */
 function peekPose() {
-  // 屏幕左边那只手是模型的右手（面朝观众）
   const near = peek.side < 0 ? 'right' : 'left';
   const far = near === 'left' ? 'right' : 'left';
   const out = peek.phase === 'out';
-  const inward = -peek.side;
-  const roll = (deg) => -inward * deg;          // 正值 = 往屏幕内侧歪
-  const yaw = inward * (out ? 14 : 20);         // 朝屏幕内侧看
+  // 侧身朝向屏内之后，头要往观众这边扭回来；这是 3/4 侧脸，不是整张正脸
+  const lookBack = peek.side < 0 ? -58 : 58;
   return {
     bones: [
-      // 髋先歪，整条腿跟着斜着垂在边外
-      ['hips', 0, 0, roll(17)],
-      ['leftUpperLeg', -9, 0, roll(-5)], ['rightUpperLeg', -4, 0, roll(-4)],
-      ['leftLowerLeg', 26, 0, 0], ['rightLowerLeg', 16, 0, 0],
-      ['leftFoot', 12, 0, 0], ['rightFoot', 8, 0, 0],
-      // 上身再叠一点侧弯，头最后补一段：手贴在线上，头明显进去
-      ['spine', 1, 0, roll(9)], ['chest', 1, 0, roll(6)],
-      ['neck', 2, yaw * 0.3, roll(5)],
-      ['head', out ? 4 : -1, yaw, roll(out ? 8 : 13)]
+      ['hips', 0, 0, 0],
+      ['leftUpperLeg', -3, 0, 0], ['rightUpperLeg', 2, 0, 0],
+      ['leftLowerLeg', 8, 0, 0], ['rightLowerLeg', 5, 0, 0],
+      ['leftFoot', 2, 0, 0], ['rightFoot', 1, 0, 0],
+      // 前倾：髋只借一点，主要是脊柱往屏内折，头才探得过去
+      ['spine', out ? 14 : 18, 0, 0],
+      ['chest', out ? 8 : 11, 0, 0],
+      ['upperChest', 4, 0, 0],
+      ['neck', 2, lookBack * 0.35, 0],
+      ['head', out ? 3 : -4, lookBack, 0]
     ],
     armSwing: 0,
-    // 近侧手抓在边线上（高一点），远侧手跨过来抓在下面一点，形成上下一前一后的两只手
-    armRaise: { [near]: out ? 118 : 146, [far]: out ? 92 : 112 }
+    // 近侧手举到脸侧抓边线，远侧手自然垂（露头时放下一点，像确认没人看）
+    armRaise: { [near]: out ? 104 : 126, [far]: out ? 14 : 22 }
   };
 }
 
@@ -1203,13 +1435,16 @@ function peekStart(anchor) {
   peek.hwnd = anchor.hwnd;
   peek.w = 0;
   peek.positioned = false;
+  peek.checked = false;
+  peek.half = bodyHalfPx();                 // 半身宽必须在正面站姿下量，侧身之后量不准
+  peek.yaw = (anchor.side < 0 ? 1 : -1) * Math.PI / 2;   // 侧身朝屏内
   peek.nextAt = performance.now() + PEEK.hideMs[0] + Math.random() * (PEEK.hideMs[1] - PEEK.hideMs[0]);
+  peek.posAt = performance.now() + 560;     // 等转身走完再定位，否则量到的是转到一半的头
   peek.nearFrom = 0;
   stopWalk();
   if (brain.current) { brain.current = null; brain.fading.length = 0; }
-  // 先不挪：等姿势 weight 上来（updatePeek 里 w>0.6）再按真实手位一次性贴过去，
-  // 否则会先用站姿的手位挪一次、成型后再挪一次，看到的是两段跳
-  console.log('[peek] hide side=' + anchor.side + ' screen=' + anchor.screen);
+  turnTo(peek.yaw, 0.5);
+  console.log('[peek] hide side=' + anchor.side + ' screen=' + anchor.screen + ' yaw=' + peek.yaw.toFixed(2));
   return true;
 }
 
@@ -1219,20 +1454,24 @@ function peekStop(reason) {
   peek.on = false;
   peek.w = 0;
   peek.nearFrom = 0;
+  peek.positioned = false;
   peek.cooldownUntil = Date.now() + 1200;
+  turnTo(0, 0.5);   // 出来就转回正面
 }
 
-function peekToggle() {
+async function peekToggle(side) {
   if (peek.on) { peekStop('menu'); peekCooldownClear(); return 'stop'; }
-  refreshSeatGeom();
-  let a = findPeekAnchor();
+  await refreshSeatGeom();
+  let a = side != null ? null : findPeekAnchor();
   // 不在边上就往最近的屏幕边靠拢：直接按比例算一个，别让用户先把人拖过去
   if (!a) {
-    const b = seat.bounds, area = seat.area;
+    const b = peekBounds(), area = peekArea();
     if (!b || !area) return 'none';
-    const mid = b.x + window.innerWidth / 2;
-    const toL = mid - area.x, toR = area.x + area.width - mid;
-    a = toL <= toR ? { side: -1, anchorX: area.x, screen: true, hwnd: null } : { side: 1, anchorX: area.x + area.width, screen: true, hwnd: null };
+    const s = side != null ? side : (() => {
+      const mid = b.x + window.innerWidth / 2;
+      return mid - area.x <= area.x + area.width - mid ? -1 : 1;
+    })();
+    a = s < 0 ? { side: -1, anchorX: area.x, screen: true, hwnd: null } : { side: 1, anchorX: area.x + area.width, screen: true, hwnd: null };
   }
   if (seat.mode) seatStand('peek');
   peekCooldownClear();
@@ -1264,11 +1503,26 @@ function updatePeek(dt, now) {
   if (!on) return;
 
   if (peek.on) {
-    // 拖拽 / 坐上别的地方 / 打开面板：立刻出来
-    if (dragging || seat.mode || panelOpen()) { peekStop('interrupt'); return; }
+    // 坐上别的地方 / 打开面板：立刻出来（dragging 不判 —— 右键菜单后 drag 状态可能还挂着，会把藏身立刻打断）
+    if (seat.mode || panelOpen()) { peekStop('interrupt'); return; }
     syncPeekToTarget();
-    // 姿势要等 weight 上来手才到位，位姿一旦基本成型就按真实手位再对一次
-    if (!peek.positioned && peek.w > 0.6) { peek.positioned = true; applyPeekPosition(180); }
+    // 等转身和姿势都成型后再定位：侧身朝屏内时「头比髋更靠里」，据此自检朝向，反了就翻过来
+    if (!peek.positioned && peek.w > 0.6 && now >= peek.posAt) {
+      const hd = boneScreen('head'), hp = boneScreen('hips');
+      if (hd && hp && !peek.checked) {
+        peek.checked = true;
+        const inward = -peek.side;
+        if ((hd.x - hp.x) * inward < 0) {
+          peek.yaw = -peek.yaw;
+          turnTo(peek.yaw, 0.45);
+          peek.posAt = now + 520;
+          console.log('[peek] 朝向反了，翻转 yaw → ' + peek.yaw.toFixed(2));
+          return;
+        }
+      }
+      peek.positioned = true;
+      applyPeekPosition(260);
+    }
     if (now >= peek.nextAt) {
       peek.phase = peek.phase === 'out' ? 'hide' : 'out';
       peek.nextAt = now + (peek.phase === 'out'
@@ -1460,6 +1714,12 @@ function composeLife(dt) {
     if (def.armSwing) {
       armSwing.left += def.armSwing.left * w;
       armSwing.right += def.armSwing.right * w;
+    }
+    /* 抬臂（外展）：以前只有 seat / peek 层用，动作库要用「躺开手 / 撑头」必须能自己抬，
+       缺这段时 armRaise 恒为 0，上臂角度会被 ARM_BASE 覆盖掉，手永远贴在身侧 */
+    if (def.armRaise) {
+      armRaise.left += def.armRaise.left * w;
+      armRaise.right += def.armRaise.right * w;
     }
     if (def.morphs) for (const [k, v] of Object.entries(def.morphs)) morphs.set(k, v * w);
   };
@@ -3209,7 +3469,7 @@ window.pet.onCommand(async (msg) => {
         return reply(true, { ok: true });
 
       case 'action.list':
-        return reply(true, { actions: Object.keys(ACTIONS), idlePool: IDLE_POOL });
+        return reply(true, { actions: Object.keys(ACTIONS), idlePool: IDLE_POOL, poseLib: POSE_LIB_NAMES });
 
       case 'action.play': {
         const name = msg.name || msg.action;
@@ -3344,7 +3604,7 @@ window.pet.onCommand(async (msg) => {
           peek: { on: peek.on, phase: peek.phase, side: peek.side, screen: peek.screen, anchorX: peek.anchorX, w: +peek.w.toFixed(2), anchor: peek.debug, probe: peekProbe() }
         });
       case 'peek.toggle':
-        return reply(true, { result: peekToggle() });
+        return reply(true, { result: await peekToggle(msg.side) });
       case 'peek.stop':
         peekStop('cmd');
         return reply(true, { ok: true });
