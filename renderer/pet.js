@@ -1454,10 +1454,23 @@ function peekShape() {
     // 否则模型对齐的是旧坐标、裁剪用的是新坐标，就是「裁剪位置不准」的来源
     if (p && typeof p.then === 'function') {
       p.then((res) => {
-        if (!res || !res.ok || !res.bounds || !peek.on || peek.screen !== false) return;
+        // 主进程没真正设上区域（比如 rgn.exe 挂了）：撤销「已裁」标记，500ms 后重试，
+        // 否则一次失败就永久认为自己裁好了
+        if (!res || !res.ok || !res.rects) {
+          peek.shapeOn = false;
+          peek.shapeSize = '';
+          peek.shapeDirty = true;
+          peek.shapeReadyAt = performance.now() + 500;
+          return;
+        }
+        if (!res.bounds || !peek.on || peek.screen !== false) return;
         peek.edgeLocal = peek.anchorX - res.bounds.x;
         console.log('[peek] edgeLocal=' + Math.round(peek.edgeLocal));
-      }).catch(() => {});
+      }).catch(() => {
+        peek.shapeOn = false;
+        peek.shapeSize = '';
+        peek.shapeDirty = true;
+      });
     }
   } catch (_) {}
 }

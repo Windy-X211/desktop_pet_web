@@ -656,6 +656,56 @@ let shapeCut = null;
 let shapeSide = -1;            // -1 贴目标窗口左边缘（留左边），+1 贴右边缘（留右边）
 let shapeSlack = 8;
 let shapeLastRects = null;
+let shapeLastApplied = null;
+
+/* Electron 没有 setShape/setWindowRgn，只能自己调 Win32。
+ * tools/rgn.exe 就是一层 SetWindowRgn 包装（启动时按源码时间戳自动编译）。 */
+let rgnExeReady = undefined;
+
+function ensureRgnExe() {
+  if (rgnExeReady !== undefined) return rgnExeReady;
+  const cs = path.join(ROOT, 'tools', 'rgn_src.cs');
+  const exe = path.join(ROOT, 'tools', 'rgn.exe');
+  if (!fs.existsSync(cs)) { log('[shape] 缺 tools/rgn_src.cs'); rgnExeReady = null; return null; }
+  if (fs.existsSync(exe) && fs.statSync(exe).mtimeMs >= fs.statSync(cs).mtimeMs) { rgnExeReady = exe; return exe; }
+  if (!fs.existsSync(CSC)) { log('[shape] 没有 csc，无法编译 rgn.exe'); rgnExeReady = null; return null; }
+  try {
+    const r = require('child_process').spawnSync(CSC,
+      ['/nologo', '/target:exe', '/optimize+', '/out:' + exe, cs], { windowsHide: true, encoding: 'utf8' });
+    if (r.status === 0 && fs.existsSync(exe)) { log('[shape] 已编译 rgn.exe'); rgnExeReady = exe; return exe; }
+    log('[shape] 编译 rgn.exe 失败 ' + String(r.stderr || r.stdout || '').slice(0, 200));
+  } catch (e) { log('[shape] 编译 rgn.exe 异常 ' + e.message); }
+  rgnExeReady = null;
+  return null;
+}
+
+function hwndString() {
+  const h = win.getNativeWindowHandle();
+  return h.length >= 8 ? h.readBigUInt64LE(0).toString() : String(h.readUInt32LE(0));
+}
+
+/* DIP → 物理像素：窗口区域必须是物理像素，缩放 125% 时不换算会整体缩小一圈 */
+function applyRegion(rects) {
+  const exe = ensureRgnExe();
+  if (!exe) throw new Error('rgn.exe 不可用');
+  const b = win.getBounds();
+  const sf = (screen.getDisplayMatching(b).scaleFactor || 1);
+  const full = rects.length === 1 && rects[0].x <= 0 && rects[0].y <= 0 &&
+    rects[0].width >= b.width - 1 && rects[0].height >= b.height - 1;
+  const args = [hwndString()];
+  if (full) args.push('reset');
+  else {
+    for (const r of rects) {
+      args.push([
+        Math.round(r.x * sf), Math.round(r.y * sf),
+        Math.round(r.width * sf), Math.round(r.height * sf)
+      ].join(','));
+    }
+  }
+  const out = require('child_process').spawnSync(exe, args, { windowsHide: true, encoding: 'utf8', timeout: 4000 });
+  if (out.status !== 0) throw new Error(String(out.stdout || out.stderr || '').trim() || ('exit ' + out.status));
+  return args;
+}
 
 function applyShapeNow() {
   if (!win || win.isDestroyed()) return null;
@@ -679,7 +729,9 @@ function applyShapeNow() {
   }
   if (!rects || !rects.length) rects = [{ x: 0, y: 0, width: W, height: H }];
   shapeLastRects = rects;
-  try { win.setShape(rects); } catch (e) { log('[shape] 失败 ' + e.message); return null; }
+  let applied = null;
+  try { applied = applyRegion(rects); } catch (e) { log('[shape] 失败 ' + e.message); return null; }
+  shapeLastApplied = applied;
   return rects;
 }
 
