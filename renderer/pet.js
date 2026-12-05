@@ -1537,6 +1537,7 @@ function peekShape() {
   const r = seat.rects.find((x) => x.id === peek.hwnd);
   if (!r) return;
   peek.shapeOn = true;
+  peek.shapeAt = performance.now();
   peek.shapeKey = Math.round(r.w) + 'x' + Math.round(r.h);
   const y0 = peek.cmdY != null ? peek.cmdY : Math.round(peekBounds().y);
   if (peek.relY == null) peek.relY = Math.round(y0 - r.y);   // 记下「我比窗口顶边低多少」，之后上下跟着走
@@ -1928,6 +1929,7 @@ function peekStart(anchor) {
   peek.offX = null;                         // 窗口相对目标边线的固定位移（裁剪那一刻定下）
   peek.offY = null;
   peek.cutOk = false;                       // 裁剪真的设上了才允许模型往里挪
+  peek.shapeAt = 0;
   if (window.pet && window.pet.peekFollow) { try { window.pet.peekFollow({ off: true }); } catch (_) {} }
   peek.lockAt = 0;
   peek.shapeKey = '';
@@ -2069,6 +2071,15 @@ function updatePeek(dt, now) {
         peek.shapeSize = sizeKey;           // 记下这次量的是哪个尺寸，别下一帧又当成「尺寸变了」
         peekShape();
       }
+    }
+
+    // 兜底：裁剪标记挂上了、但区域一直没真正落地（IPC 丢了 / rgn 失败），
+    // 那就过 900ms 强制重量一次 —— 否则这一整段藏身都会是「没有裁剪、人整只露在外面」
+    if (peek.shapeOn && !peek.cutOk && peek.shapeAt && now - peek.shapeAt > 900) {
+      peek.shapeAt = now;
+      peek.shapeDirty = true;
+      peek.shapeReadyAt = now + 60;
+      console.log('[peek] shape retry');
     }
 
     // 三段姿态权重：先伸手（gripW）→ 再探头（headW）→ 探出身（outW）
@@ -4198,6 +4209,7 @@ window.pet.onCommand(async (msg) => {
           peek: { on: peek.on, stage: peek.stage, side: peek.side, screen: peek.screen, anchorX: peek.anchorX, w: +peek.w.toFixed(2), anchor: peek.debug, probe: peekProbe(),
       positioned: peek.positioned, shapeOn: peek.shapeOn, shapeKey: peek.shapeKey, shapeSize: peek.shapeSize, shapeDirty: peek.shapeDirty,
       edgeLocal: peek.edgeLocal, shift: peek.shift, lockAt: peek.lockAt, relY: peek.relY, hwnd: peek.hwnd, cmdX: peek.cmdX, cmdY: peek.cmdY,
+      cutOk: peek.cutOk, shapeAt: peek.shapeAt, offX: peek.offX, offY: peek.offY,
       feet: feetScreen(), floorY: seat.area ? seat.area.y + seat.area.height : null }
         });
       case 'peek.toggle':

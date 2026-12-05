@@ -670,6 +670,7 @@ function applyPeekFollow() {
   const ax = peekFollow.side > 0 ? r.x + r.w : r.x;
   const nx = Math.round(ax + peekFollow.offX);
   const ny = Math.round(r.y + peekFollow.offY);
+  if (!Number.isFinite(nx) || !Number.isFinite(ny)) return;   // offX/offY 没量好就别动窗口
   const b = curBounds();
   if (Date.now() - followLogAt > 2000) {
     followLogAt = Date.now();
@@ -755,13 +756,16 @@ let posCache = null;
 let posAt = 0;
 
 function notePos(x, y) {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;   // 脏值不许进缓存，否则整条链都被污染
   posCache = { x: Math.round(x), y: Math.round(y) };
   posAt = Date.now();
 }
 
 function curBounds() {
   const b = win.getBounds();
-  if (posCache && Date.now() - posAt < 250) return Object.assign({}, b, { x: posCache.x, y: posCache.y });
+  if (posCache && Number.isFinite(posCache.x) && Number.isFinite(posCache.y) && Date.now() - posAt < 250) {
+    return Object.assign({}, b, { x: posCache.x, y: posCache.y });
+  }
   posCache = { x: b.x, y: b.y };
   posAt = 0;
   return b;
@@ -896,6 +900,7 @@ ipcMain.handle('seat-move', (_e, o) => {
     const k = Math.min(1, (Date.now() - t0) / ms);
     const e = 1 - Math.pow(1 - k, 3);
     const nx = Math.round(b.x + (x - b.x) * e), ny = Math.round(b.y + (y - b.y) * e);
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) { clearInterval(seatTimer); seatTimer = null; return; }
     win.setPosition(nx, ny);
     notePos(nx, ny);
     if (k >= 1) { clearInterval(seatTimer); seatTimer = null; }
