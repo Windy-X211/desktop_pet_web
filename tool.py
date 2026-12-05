@@ -625,15 +625,20 @@ def _dispatch(action: str, kw: dict) -> dict:
                 return {"ok": False, "error": "stream_start 需要 stream_data 或 params+values"}
             sd = {"params": params, "values": values}
         sd.setdefault("interval", int(kw.get("interval") or 40))
+        if kw.get("format") is not None:
+            sd.setdefault("format", str(kw.get("format")))
         if kw.get("repeat") is not None:
             sd["repeat"] = bool(kw.get("repeat"))
         if kw.get("fade_ms") is not None:
             sd["fade_ms"] = int(kw.get("fade_ms"))
-        n = len(sd.get("params") or [])
+        # quat 格式：params 是骨名，每骨 4 个分量；euler（默认）每骨 3 个欧拉角
+        per_bone = 4 if str(sd.get("format") or "") == "quat" else 3
+        n = len(sd.get("params") or []) * per_bone
         for i, row in enumerate(sd.get("values") or []):
             if not isinstance(row, list) or len(row) != n:
-                return {"ok": False, "error": "values 第 %d 行长度 %s 与 params 长度 %d 不一致" %
-                        (i, len(row) if isinstance(row, list) else "非数组", n)}
+                return {"ok": False, "error": "values 第 %d 行长度 %s 与每帧所需的 %d 个数（%s）不一致" %
+                        (i, len(row) if isinstance(row, list) else "非数组", n,
+                         "骨名×4" if per_bone == 4 else "欧拉通道×1")}
         return _call("start_stream", timeout=timeout, stream_data=sd)
 
     if action == "stream_append":

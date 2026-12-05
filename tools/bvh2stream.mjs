@@ -400,7 +400,7 @@ function convert(srcFile, vrm) {
   const step = STEP;
   const outFrames = [];
   const prevQ = {};
-  const prevE = {};
+  const prevR = {};
   let srcFps = 1 / bvh.frameTime || 30;
   const keepFps = FPS || srcFps;
   // 源帧率与目标帧率不一致时按比例抽帧
@@ -413,40 +413,100 @@ function convert(srcFile, vrm) {
     for (let k = 0; k < n; k++) pickIdx.push(Math.min(bvh.frames - 1, Math.round(k / ratio)));
   }
 
+  /* ---- 链式最短弧对齐 ----
+   * 每骨单独的轴向修正 K 只能保证「骨段朝向」对，绕骨轴那一圈是任选的：
+   * 实测右大腿/右肩比左半边多拧了约 180°，蒙皮被拧翻 —— 这是「人物畸形」的根因。
+   * 改成：根骨（hips）用一次全局修正 Kg 定住整体朝向与手性，
+   * 其余骨逐级用「静息子骨方向 → 目标子骨方向」的最短弧求局部旋转。
+   * 最短弧 = 零额外自转，左右对称，也不会出现 ±180 的表示翻转。 */
+  const CHILD = {
+    hips: 'spine', spine: 'chest', chest: 'neck', neck: 'head',
+    leftShoulder: 'leftUpperArm', rightShoulder: 'rightUpperArm',
+    leftUpperArm: 'leftLowerArm', rightUpperArm: 'rightLowerArm',
+    leftLowerArm: 'leftHand', rightLowerArm: 'rightHand',
+    leftUpperLeg: 'leftLowerLeg', rightUpperLeg: 'rightLowerLeg',
+    leftLowerLeg: 'leftFoot', rightLowerLeg: 'rightFoot',
+    leftFoot: 'leftToes', rightFoot: 'rightToes'
+  };
+  const ROOT = 'hips';
+  const Kg = (K[ROOT] || new THREE.Quaternion()).clone().normalize();
+
+  // 父在子前的拓扑顺序（每帧行顺序也按这个来）
+  const boneOrder = [];
+  (function walk(t) { boneOrder.push(t); (tgtChildren[t] || []).forEach(walk); })(ROOT);
+
+  const srcOf = {};
+  for (const m of mapped) srcOf[m.tgt] = m.src;
+
+  // 目标骨局部系里的「首选子骨」静息方向
+  const restChildDir = {};
+  // 对应源骨架里的子骨（用来取它的 offset）
+  const srcChildOf = {};
+  for (const m of mapped) {
+    const c = CHILD[m.tgt];
+    if (!c || !vrm.bones[c]) continue;
+    const disp = vrm.dispInFrame(vrm.bones[m.tgt].node, vrm.bones[c].node);
+    if (disp.lengthSq() < 1e-10) continue;
+    restChildDir[m.tgt] = disp.normalize();
+    const cb = bvh.bones.find((x) => x.parent === m.src.index && BONE_MAP[x.name] === c);
+    if (cb) srcChildOf[m.tgt] = cb;
+  }
+
   for (const f of pickIdx) {
     const local = localQuats(bvh, f);
     const world = worldQuats(bvh, local);
 
-    // 目标世界 = C * 源世界 * K(bone)
-    const tgtWorld = {};
-    for (const m of mapped) {
-      tgtWorld[m.tgt] = fix.q.clone().multiply(world[m.src.index]).multiply(K[m.tgt]);
+    // 源骨段世界方向（已施加 C 的竖直修正）
+    const srcDir = {};
+    for (const t in srcChildOf) {
+      const o = new THREE.Vector3(...srcChildOf[t].offset);
+      if (o.lengthSq() < 1e-12) continue;
+      srcDir[t] = o.normalize().applyQuaternion(world[srcOf[t].index]).applyQuaternion(fix.q).normalize();
     }
 
+    const tgtWorld = {};
     const row = [];
-    for (const m of mapped) {
-      const b = m.tgt;
+    for (const b of boneOrder) {
       const par = tgtParent[b];
-      const parentWorld = par ? tgtWorld[par] : new THREE.Quaternion();
-      const qLocal = parentWorld.clone().invert().multiply(tgtWorld[b]);
+      const parentWorld = par ? tgtWorld[par] : null;
+      let R;
+      if (!par) {
+        // 根骨：整体朝向（含左右手性与转向）由全局修正定住
+        R = fix.q.clone().multiply(world[srcOf[b].index]).multiply(Kg);
+      } else if (srcDir[b] && restChildDir[b]) {
+        // 子骨方向在父系下的目标
+        const want = srcDir[b].clone().applyQuaternion(parentWorld.clone().invert()).normalize();
+        /* rotation-minimizing 传递：不从静息方向直接求最短弧（那样在「子骨方向接近反向」时
+         * 轴向不定，单帧自转可达 90°+，表现为贴图/蒙皮突然拧一下），
+         * 而是在上一帧的姿态上叠加一个「很小的」增量旋转去对准目标方向，天然连续。 */
+        const prev = prevR[b];
+        if (prev) {
+          const cur = restChildDir[b].clone().applyQuaternion(prev).normalize();
+          const dq = new THREE.Quaternion().setFromUnitVectors(cur, want);
+          R = dq.multiply(prev);
+        } else {
+          R = new THREE.Quaternion().setFromUnitVectors(restChildDir[b], want);
+        }
+        prevR[b] = R.clone();
+      } else {
+        // 叶子骨（头/手/脚趾）：没有子段可约束，沿用同一个全局映射，只取它相对父骨的增量
+        R = parentWorld.clone().invert().multiply(fix.q.clone().multiply(world[srcOf[b].index]).multiply(Kg));
+      }
+      if (!R.w && !R.x && !R.y && !R.z) R.set(0, 0, 0, 1);
+      tgtWorld[b] = parentWorld ? parentWorld.clone().multiply(R) : R.clone();
 
-      // 渲染端做 restQ * q(euler)，所以先除掉静息旋转
-      const rel = vrm.bones[b].q.clone().invert().multiply(qLocal);
-
-      // 四元数半球连续化，避免欧拉角在 ±180 处翻转
+      // 渲染端做 restQ * q，所以先除掉静息旋转
+      const rel = vrm.bones[b].q.clone().invert().multiply(R).normalize();
+      // 四元数半球连续化（同一旋转取更接近上一帧的那一半，播放端 slerp 不会绕远路）
       const pq = prevQ[b];
       if (pq && rel.dot(pq) < 0) rel.set(-rel.x, -rel.y, -rel.z, -rel.w);
       prevQ[b] = rel.clone();
-
-      const [ex, ey, ez] = decomposeContinuous(rel, prevE[b]);
-      prevE[b] = [ex, ey, ez];
-      row.push(+ex.toFixed(3), +ey.toFixed(3), +ez.toFixed(3));
+      row.push(+rel.x.toFixed(6), +rel.y.toFixed(6), +rel.z.toFixed(6), +rel.w.toFixed(6));
     }
     outFrames.push(row);
   }
 
-  const params = [];
-  for (const m of mapped) params.push(m.tgt + '.rotation.x', m.tgt + '.rotation.y', m.tgt + '.rotation.z');
+  const params = boneOrder.slice();
 
   /* ---- 调试：逐骨打印 K 与首帧朝向误差 ---- */
   if (has('debug')) {
@@ -480,6 +540,7 @@ function convert(srcFile, vrm) {
   const fixEuler = new THREE.Euler().setFromQuaternion(fix.q, 'XYZ');
   return {
     json: {
+      format: 'quat',
       name: path.basename(srcFile, '.bvh'),
       source: srcFile,
       vrm: path.basename(VRM),
@@ -524,7 +585,7 @@ for (const f of files) {
     const fixDeg = json.global_fix_deg.map((v) => v.toFixed(1) + '°').join(',');
     console.log(
       `✓ ${json.name.padEnd(28)} ${String(json.frame_count).padStart(5)}帧 ` +
-      `${(json.duration_ms / 1000).toFixed(1).padStart(6)}s  ${String(json.params.length / 3).padStart(2)}骨 ` +
+      `${(json.duration_ms / 1000).toFixed(1).padStart(6)}s  ${String(json.params.length).padStart(2)}骨 ` +
       `${String(size).padStart(5)}KB  C=(${fixDeg})  ${Date.now() - t0}ms`
     );
     ok++;

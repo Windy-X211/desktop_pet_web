@@ -118,7 +118,7 @@ function listAnims() {
         file: f,
         frames: j.frame_count || j.values.length,
         duration_ms: Math.round(j.duration_ms || (j.values.length * (j.interval_ms || 33))),
-        bones: Math.round(j.params.length / 3)
+        bones: j.format === 'quat' ? j.params.length : Math.round(j.params.length / 3)
       });
     } catch (_) { /* 坏文件跳过 */ }
   }

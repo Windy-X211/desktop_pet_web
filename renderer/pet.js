@@ -92,6 +92,12 @@ const _e = new THREE.Euler();
 const _q = new THREE.Quaternion();
 const _v = new THREE.Vector3();
 const _q2 = new THREE.Quaternion();
+/* 流式四元数通道用的临时量：逐帧会调用上千次，不能每次 new */
+const _qs0 = new THREE.Quaternion();
+const _qs1 = new THREE.Quaternion();
+const _qsO = new THREE.Quaternion();
+const _qsF = new THREE.Quaternion();
+const Q_IDENT = new THREE.Quaternion();
 
 function quatFromDeg(x, y, z) {
   _e.set(THREE.MathUtils.degToRad(x), THREE.MathUtils.degToRad(y), THREE.MathUtils.degToRad(z), 'XYZ');
@@ -812,49 +818,77 @@ function lookAtPose() {
 }
 
 /* ============================ 收势（动作播完回静息） ============================
- * 动画库的 VRMA/BVH 播完后，不能只让 mixer 自己 fadeOut 再 stop：
- * three.js 解绑动作时会 restoreOriginalState()，把骨骼写回「绑定那一刻」的旧快照，
- * 看到的正是「末帧停一下，然后弹回静息」。BVH 原来那段 240ms 线性归零也太短。
- * 做法：停下的瞬间把整套 normalized 姿态拍下来，之后每帧按 smoothstep 把姿态
- * 过渡到正常算出来的静息层，位置（hips）同样过渡。 */
-const settle = { t: 0, dur: 0, q: null, hips: null };
+ * 三件事必须同时满足，少一个就会「不顺滑」：
+ *   1) 起点必须是片子真正的末帧 —— 不能先 stop 再往回淡：three.js 解绑动作会
+ *      restoreOriginalState()，把骨骼写回「绑定那一刻」的旧快照，不是末帧；
+ *   2) 混合要写在 mixer.update() 之后、vrm.update() 之前 —— 写在之前会被片子盖回去，
+ *      写在渲染之后这一帧就已经露出旧快照了；
+ *   3) 不能在 mixer.update() 里同步 stop（finished 回调就在里面），那样这一帧会用旧快照渲染。
+ * 所以：片子结束那一帧把整套 normalized 姿态拍下来当起点，之后每帧在 mixer 之后
+ * 按 smoothstep slerp 到「当帧算出来的静息姿态」（呼吸/视线都是活的，不是死目标），
+ * 混合走完才真正释放动作。 */
+const ret = { w: 0, dur: 0, src: null, srcHips: null, act: null, clip: null,
+  idle: new Map(), idleHips: new THREE.Vector3() };
+let pendingAnimEnd = false;        // finished 只置位，统一在循环顶部处理
+let pendingActionRelease = false;  // 收势走完才真正 stop 动作
 
-function captureSettle(dur) {
-  if (!vrm || !NORM.size) return;
-  const q = new Map();
-  for (const [k, n] of NORM) q.set(k, n.quaternion.clone());
+function startReturn(dur) {
+  if (!vrm || !NORM.size) return false;
+  const src = new Map();
+  for (const [k, n] of NORM) src.set(k, n.quaternion.clone());
   const hn = NORM.get('hips');
-  settle.q = q;
-  settle.hips = hn ? hn.position.clone() : null;
-  settle.t = 0;
-  settle.dur = Math.max(0.15, dur || 0.45);
+  ret.src = src;
+  ret.srcHips = hn ? hn.position.clone() : null;
+  ret.act = anim.action;
+  ret.clip = anim.clip;
+  ret.w = 0;
+  ret.dur = Math.max(0.2, dur || 0.55);
+  return true;
 }
 
-function clearSettle() {
-  settle.q = null;
-  settle.hips = null;
-  settle.t = 0;
-  settle.dur = 0;
+function clearReturn() {
+  ret.src = null;
+  ret.srcHips = null;
+  ret.act = null;
+  ret.clip = null;
+  ret.w = 0;
+  ret.dur = 0;
+  pendingActionRelease = false;
 }
 
-function applySettle(dt) {
-  if (!settle.q || settle.dur <= 0) return;
-  settle.t += dt;
-  const k = clamp(settle.t / settle.dur, 0, 1);
-  const e = smooth(k);                 // 0 = 停在末帧姿态，1 = 完全回到静息层
-  for (const [key, q0] of settle.q) {
-    const n = NORM.get(key);
-    if (!n) continue;
-    _q2.copy(n.quaternion);
-    n.quaternion.copy(q0).slerp(_q2, e);
+/* applyLife 末尾调用：记下「本帧算出来的静息姿态」作为收势目标 */
+function snapshotIdlePose() {
+  if (ret.dur <= 0) return;
+  for (const [k, n] of NORM) {
+    let q = ret.idle.get(k);
+    if (!q) { q = new THREE.Quaternion(); ret.idle.set(k, q); }
+    q.copy(n.quaternion);
   }
   const hn = NORM.get('hips');
-  if (hn && settle.hips) hn.position.lerpVectors(settle.hips, hn.position, e);
-  if (k >= 1) clearSettle();
+  if (hn) ret.idleHips.copy(hn.position);
+}
+
+/* mixer.update() 之后调用：把片子给的姿态平滑收回静息 */
+function applyReturn(dt) {
+  if (ret.dur <= 0 || !ret.src) return;
+  ret.w = Math.min(1, ret.w + dt / ret.dur);
+  const e = smooth(ret.w);
+  for (const [k, src] of ret.src) {
+    const n = NORM.get(k);
+    const tq = ret.idle.get(k);
+    if (!n || !tq) continue;
+    n.quaternion.copy(src).slerp(tq, e);
+  }
+  const hn = NORM.get('hips');
+  if (hn && ret.srcHips) hn.position.lerpVectors(ret.srcHips, ret.idleHips, e);
+  if (ret.w >= 1) {
+    ret.src = null; ret.srcHips = null; ret.dur = 0; ret.w = 0;
+    pendingActionRelease = true;   // 循环顶部再释放，别在渲染前动骨骼
+  }
 }
 
 /* ============================ 应用姿态 ============================ */
-function applyLife(life, blink, dt) {
+function applyLife(life, blink) {
   const { pose, armSwing, morphs } = life;
   const touched = new Set();
 
@@ -924,12 +958,14 @@ function applyLife(life, blink, dt) {
   }
 }
 
-/* 外部流式覆盖：写在 raw 骨骼上，必须在 vrm.update() 之后调用 */
+/* 外部流式覆盖：写在 raw 骨骼上，必须在 vrm.update() 之后调用
+ * form='quat' 时 slot.q 直接是四元数（restQ * q）；form='euler' 时是旧的欧拉角度 */
 function applyStreamOverrides() {
   for (const [boneName, slot] of state.overrides) {
     const b = resolveBone(boneName);
     if (!b) continue;
-    b.node.quaternion.copy(b.restQ).multiply(quatFromDeg(slot.r[0], slot.r[1], slot.r[2]));
+    if (slot.q) b.node.quaternion.copy(b.restQ).multiply(_q2.set(slot.q[0], slot.q[1], slot.q[2], slot.q[3]));
+    else b.node.quaternion.copy(b.restQ).multiply(quatFromDeg(slot.r[0], slot.r[1], slot.r[2]));
     if (slot.p[0] || slot.p[1] || slot.p[2]) b.node.position.copy(b.restP).add(_v.set(slot.p[0], slot.p[1], slot.p[2]));
     if (slot.s[0] !== 1 || slot.s[1] !== 1 || slot.s[2] !== 1) b.node.scale.copy(b.restS).multiply(_v.set(slot.s[0], slot.s[1], slot.s[2]));
   }
@@ -938,7 +974,9 @@ function applyStreamOverrides() {
 /* ============================ 流式动作 ============================ */
 function newStream(payload) {
   const sd = payload.stream_data || {};
+  const fmt = String(sd.format || payload.format || 'euler');
   return {
+    form: fmt === 'quat' ? 'quat' : 'euler',
     params: sd.params || payload.params || [],
     frames: (sd.values || payload.values || []).map((r) => r.slice()),
     interval: Math.max(8, sd.interval || 33),
@@ -978,6 +1016,34 @@ function updateStream(now) {
   let i0 = Math.floor(raw);
   let frac = raw - i0;
   const o0 = new Map(), o1 = new Map(), m0 = new Map(), m1 = new Map();
+
+  if (st.form === 'quat') {
+    /* 四元数通道：直接 slerp，淡入是 slerp(静止, 目标, w)
+     * 旧写法「欧拉分量 × w」等价于在欧拉空间里插值，遇到万向锁会整圈扫，这才是动作突变的来源 */
+    let f0, f1;
+    if (st.repeat) {
+      i0 = ((i0 % n) + n) % n;
+      f0 = st.frames[i0];
+      f1 = st.frames[(i0 + 1) % n];
+    } else {
+      if (i0 >= n - 1) { i0 = n - 1; frac = 0; }
+      f0 = st.frames[i0];
+      f1 = st.frames[Math.min(i0 + 1, n - 1)];
+    }
+    const w = clamp((now - st.startedAt) / Math.max(1, st.fade), 0, 1);
+    const names = st.params;
+    const len = Math.min(names.length, f0.length >> 2);
+    for (let i = 0; i < len; i++) {
+      const k = i * 4;
+      _qs0.set(f0[k], f0[k + 1], f0[k + 2], f0[k + 3]);
+      _qs1.set(f1[k], f1[k + 1], f1[k + 2], f1[k + 3]);
+      if (_qs0.dot(_qs1) < 0) _qs1.set(-_qs1.x, -_qs1.y, -_qs1.z, -_qs1.w);
+      _qsO.copy(_qs0).slerp(_qs1, clamp(frac, 0, 1));
+      if (w < 1) { _qsF.copy(_qsO); _qsO.copy(Q_IDENT).slerp(_qsF, w); }
+      state.overrides.set(names[i], { q: [_qsO.x, _qsO.y, _qsO.z, _qsO.w], p: [0, 0, 0], s: [1, 1, 1] });
+    }
+    return;
+  }
 
   if (st.repeat) {
     i0 = ((i0 % n) + n) % n;
@@ -1883,12 +1949,27 @@ function fadeOutStream(prev) {
   const last = prev.frames[prev.frames.length - 1];
   if (!last) return null;
   const n = 18, rows = [];
+  const isQuat = prev.form === 'quat';
   for (let i = 1; i <= n; i++) {
     const t = i / n;
     const k = 1 - Math.pow(1 - t, 2);
-    rows.push(last.map((v) => (typeof v === 'number' ? v * (1 - k) : v)));
+    if (isQuat) {
+      /* 四元数通道：slerp 到静止姿，等价于沿最短弧收回 */
+      const row = new Array(last.length);
+      for (let j = 0; j + 3 < last.length; j += 4) {
+        _qs0.set(last[j], last[j + 1], last[j + 2], last[j + 3]);
+        _qsO.copy(Q_IDENT).slerp(_qs0, 1 - k);
+        row[j] = +_qsO.x.toFixed(6); row[j + 1] = +_qsO.y.toFixed(6);
+        row[j + 2] = +_qsO.z.toFixed(6); row[j + 3] = +_qsO.w.toFixed(6);
+      }
+      rows.push(row);
+    } else {
+      rows.push(last.map((v) => (typeof v === 'number' ? v * (1 - k) : v)));
+    }
   }
-  return newStream({ stream_data: { params: prev.params, values: rows, interval: 20, repeat: false, fade_ms: 0 } });
+  return newStream({
+    stream_data: { format: prev.form, params: prev.params, values: rows, interval: 20, repeat: false, fade_ms: 0 }
+  });
 }
 
 function clearStreamNow() {
@@ -1970,6 +2051,7 @@ async function playBvh(name) {
   clearStreamNow();
   state.stream = newStream({
     stream_data: {
+      format: data.format || 'euler',
       params: data.params,
       values: data.values,
       interval: data.interval_ms || (1000 / (data.fps || 30)),
