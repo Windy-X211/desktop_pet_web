@@ -1394,9 +1394,11 @@ function syncPeekToTarget() {
   if (!peek.on || peek.screen || peek.hwnd == null) return false;
   const r = seat.rects.find((x) => x.id === peek.hwnd);
   if (!r) {
-    // 目标窗口关掉了/枚举器断了：别拿着死 hwnd 一直推 z-order（SetWindowPos 会回 1400）
-    if (!peek.missAt) peek.missAt = performance.now();
-    else if (performance.now() - peek.missAt > 600) peekStop('target-gone');
+    // 目标窗口关掉了/枚举器断了
+    if (!peek.missAt) {
+      peek.missAt = performance.now();
+      console.log('[peek] target missing hwnd=' + peek.hwnd + ' rects=' + seat.rects.length);
+    } else if (performance.now() - peek.missAt > 600) peekStop('target-gone');
     return false;
   }
   peek.missAt = 0;
@@ -1404,6 +1406,10 @@ function syncPeekToTarget() {
   if (Math.abs(ax - peek.anchorX) <= 0.5 && peek.cmdX != null) return false;
   peek.anchorX = ax;
   applyPeekPosition(0);
+  if (peek.cmdX != null && performance.now() - (peek.followAt || 0) > 500) {
+    peek.followAt = performance.now();
+    console.log('[peek] follow ax=' + Math.round(ax) + ' tx=' + peek.cmdX + ' ' + (peek.stage || ''));
+  }
   return true;
 }
 
@@ -1468,7 +1474,9 @@ function applyPeekPosition(ms) {
   const b = peekBounds();
   if (!b) return;
   const inward = peekInward();
-  const ty = b.y;
+  // y 不再重复取 bounds：藏身期间不换高度，取第一次定下的 cmdY，
+  // 免得缓存 bounds 过期时每跟一拍就把窗口上下拽一下
+  const ty = peek.cmdY != null ? peek.cmdY : b.y;
   const ppm = pxPerMeterNow() || 260;
   let anchorPx;
   if (peek.stage === 'in') {
@@ -1679,10 +1687,6 @@ function peekStart(anchor) {
 function peekStop(reason) {
   if (!peek.on) return;
   console.log('[peek] stop (' + (reason || '') + ')');
-  // 之前压到了别的窗口下面，出来要把置顶还回去
-  if (!peek.screen && peek.hwnd != null) {
-    try { window.pet.zorder({ restore: true }); } catch (_) {}
-  }
   peek.zAt = 0;
   peek.on = false;
   peekShape(true);   // 先关形状再出来，否则人会被裁在边外看不见
@@ -1759,14 +1763,8 @@ function updatePeek(dt, now) {
     if (seat.mode || panelOpen()) { peekStop('interrupt'); return; }
     syncPeekToTarget();
 
-    // 窗口边缘：真的把自己的窗口压到那个窗口下面，身体才会被它挡住
-    // （必须每 0.6s 重推一次：用户点一下那个窗口，z-order 就变了）
-    if (!peek.screen && peek.hwnd != null && peek.gripW > 0.4 && now - (peek.zAt || 0) > 600) {
-      peek.zAt = now;
-      try { window.pet.zorder({ below: peek.hwnd }); } catch (_) {}
-    }
     // 窗口形状只在「藏身到位那一刻」定一次：之后整个窗口跟着目标窗口平移，
-// 局部裁剪区不再重算（重算就会追着跑、越追越错位）。
+    // 局部裁剪区不再重算（重算就会追着跑、越追越错位）。
     if (!peek.screen && peek.hwnd != null && peek.positioned && peek.stage !== 'in' && now - (peek.shapeAt || 0) > 120) {
       peek.shapeAt = now;
       peekShape();
