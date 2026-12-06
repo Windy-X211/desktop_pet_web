@@ -162,11 +162,22 @@ renderer/retarget.js  BVH 动作的运行时重定向（模型自匹配）
 renderer/motion_layer.js  动作补充层（视线 / 呼吸 / 末端阻尼）
 tools/bvh2src.mjs  BVH → 模型无关动作（推荐）
 tools/bvh2stream.mjs  BVH → 指定模型的预烘动作（旧路线）
-config.json        模型与窗口/端口
-settings.json      用户偏好（自动生成）
+config.json        模型与窗口/端口、用户数据目录（userRoot）
 test-client.js     协议自检
-pet.log            运行日志（含渲染进程 console）
 ```
+
+**用户数据不放在插件目录里**（插件会被更新覆盖），统一落在 `config.json` 的 `userRoot`，
+默认 `E:\appdata\desktop_pet_web`：
+
+```
+<userRoot>/settings.json   用户偏好（自动生成）
+<userRoot>/userdata/       Chromium 配置与缓存
+<userRoot>/mpl/            MPL 语义脚本（AI 生成的动画，动画库的 MPL 页读这里）
+<userRoot>/pet.log         运行日志（含渲染进程 console）
+```
+
+首次启动会把旧的 `settings.json` / `pet.log` / `mpl/*.mpl` 从插件目录**复制**过去（原文件保留）。
+`_runtime.json` 和 `_plugin.log` 描述的是插件宿主自己的进程状态，仍留在插件目录。
 
 ## 命中判定（为什么能点到）
 
@@ -181,6 +192,6 @@ pet.log            运行日志（含渲染进程 console）
 
 - `speak`（TTS + 口型）还没接，目前只有 `say` 字幕；下一步做
 - 动作是程序化姿态（头/颈/胸/腰），没有手臂大动作 —— 不同模型手臂轴向不一致，容易炸模，等做「轴向标定」再加
-- 本机 Electron 默认 userData 路径会让 Chromium 直接崩，代码里已强制指到 `./userdata`，不要删
+- 本机 Electron 默认 userData 路径会让 Chromium 直接崩，代码里已强制指到 `<userRoot>/userdata`，不要删
 - `--no-sandbox` 是这台机器的必要参数（不带就静默退出）
 - 窗口坐在别的窗口标题栏上（Mate-Engine 的 window sitting）还没做，需要 Win32 前台窗口几何，属于下一步
