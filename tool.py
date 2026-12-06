@@ -722,6 +722,20 @@ def _dispatch(action: str, kw: dict) -> dict:
     if action == "trace_get":
         return _call("trace.get", timeout=timeout, n=int(kw.get("n") or 200))
 
+    if action == "mpl_play":
+        src = kw.get("mpl")
+        if src is None:
+            src = kw.get("text")
+        if not src or not str(src).strip():
+            return {"ok": False, "error": "mpl_play 需要 mpl 字段（MPL 脚本全文）"}
+        payload = {"mpl": str(src)}
+        if kw.get("dry") is not None:
+            payload["dry"] = bool(kw.get("dry"))
+        if kw.get("save"):
+            payload["save"] = str(kw.get("save"))
+        # 编译在桌宠的 Node 侧做，可能比普通命令慢，给足超时
+        return _call("mpl.play", timeout=max(timeout, 20.0), **payload)
+
     if action == "raw":
         cmd = kw.get("cmd")
         if not cmd:
