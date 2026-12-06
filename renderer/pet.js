@@ -3424,7 +3424,8 @@ const ui = {
   lie: document.getElementById('s-lie'),
   peek: document.getElementById('s-peek'),
   peekwin: document.getElementById('s-peekwin'),
-  model: document.getElementById('s-model')
+  model: document.getElementById('s-model'),
+  userroot: document.getElementById('s-userroot')
 };
 const labels = {
   scale: document.getElementById('v-scale'),
@@ -3434,6 +3435,41 @@ const labels = {
 };
 
 function setScaleLabel(v) { if (labels.scale) labels.scale.textContent = Number(v).toFixed(2); }
+
+/* ---------------- 用户数据：位置显示 / 打开 / 迁移 ---------------- */
+async function refreshUserData() {
+  if (!ui.userroot || !window.pet.userdataInfo) return;
+  try {
+    const i = await window.pet.userdataInfo();
+    ui.userroot.value = i.root || '';
+    ui.userroot.title = (i.root || '') + (i.mplCount != null ? '  ·  mpl ' + i.mplCount + ' 个脚本' : '');
+  } catch (_) {}
+}
+
+const btnUserOpen = document.getElementById('b-userdata-open');
+if (btnUserOpen) {
+  btnUserOpen.addEventListener('click', async () => {
+    const r = await window.pet.userdataOpen();
+    if (!r || !r.ok) say('打不开目录：' + ((r && r.error) || '未知错误'), 2200);
+  });
+}
+
+const btnUserMigrate = document.getElementById('b-userdata-migrate');
+if (btnUserMigrate) {
+  btnUserMigrate.addEventListener('click', async () => {
+    btnUserMigrate.disabled = true;
+    try {
+      const r = await window.pet.userdataMigrate();
+      if (!r) return;
+      if (r.canceled) return;
+      if (!r.ok) { say('迁移失败：' + (r.error || '未知错误'), 3000); return; }
+      say(`已迁移到 ${r.root}（脚本 ${r.mpl} 个）· 重启后生效`, 5200);
+      if (ui.userroot) { ui.userroot.value = r.root; ui.userroot.title = r.root + '（重启后生效）'; }
+    } finally {
+      btnUserMigrate.disabled = false;
+    }
+  });
+}
 
 function togglePanel() {
   panel.classList.toggle('show');
@@ -3460,6 +3496,7 @@ function syncUi() {
   if (ui.peek) ui.peek.checked = settings.peekEdges !== false;
   if (ui.peekwin) ui.peekwin.checked = settings.peekWindowEdge !== false;
   ui.model.value = settings.model || '';
+  refreshUserData();
   setScaleLabel(wheelScale);
   labels.idle.textContent = settings.idleInterval + 's';
   labels.fade.textContent = settings.transitionMs + 'ms';

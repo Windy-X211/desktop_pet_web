@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, screen, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, screen, dialog, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -8,19 +8,6 @@ const { spawn } = require('child_process');
 const { WebSocketServer } = require('ws');
 
 const ROOT = __dirname;
-const LOG_PATH = path.join(ROOT, 'pet.log');
-function log(...args) {
-  const line = '[' + new Date().toISOString().slice(11, 23) + '] ' + args.map(String).join(' ') + '\n';
-  try { fs.appendFileSync(LOG_PATH, line); } catch (_) {}
-}
-process.on('uncaughtException', (e) => log('UNCAUGHT', e && e.stack || e));
-process.on('unhandledRejection', (e) => log('UNHANDLED', e && e.stack || e));
-log('boot pid=' + process.pid + ' electron=' + process.versions.electron);
-
-// 默认 userData 在本机被重定向，Chromium 会崩，必须落到项目目录
-app.setPath('userData', path.join(__dirname, 'userdata'));
-app.setPath('crashDumps', path.join(__dirname, 'userdata', 'crash'));
-app.commandLine.appendSwitch('no-sandbox');
 const configPath = path.join(ROOT, 'config.json');
 const config = Object.assign(
   { model: '', width: 460, height: 820, scale: 1, wsPort: 8765, tcpPort: 8766, alwaysOnTop: true, startPosition: 'bottom-right' },
@@ -30,8 +17,64 @@ const config = Object.assign(
 if (process.env.PET_WS_PORT) config.wsPort = Number(process.env.PET_WS_PORT) || config.wsPort;
 if (process.env.PET_TCP_PORT) config.tcpPort = Number(process.env.PET_TCP_PORT) || config.tcpPort;
 
+/* ---------------- 用户数据根目录 ----------------
+ * 程序装在插件目录里（会被更新/覆盖），用户数据一律外置：
+ *   <USER_ROOT>/settings.json   用户设置
+ *   <USER_ROOT>/userdata/       Chromium 配置与缓存
+ *   <USER_ROOT>/mpl/            MPL 语义脚本（AI 生成的动画）
+ *   <USER_ROOT>/pet.log         运行日志
+ * 位置由 config.json 的 userRoot 或环境变量 PET_USER_ROOT 决定。 */
+const USER_ROOT = path.resolve(
+  process.env.PET_USER_ROOT || config.userRoot || 'E:\\appdata\\desktop_pet_web'
+);
+const USER_MPL = path.join(USER_ROOT, 'mpl');
+for (const d of [USER_ROOT, path.join(USER_ROOT, 'userdata'), USER_MPL]) {
+  try { fs.mkdirSync(d, { recursive: true }); } catch (_) {}
+}
+
+const LOG_PATH = path.join(USER_ROOT, 'pet.log');
+function log(...args) {
+  const line = '[' + new Date().toISOString().slice(11, 23) + '] ' + args.map(String).join(' ') + '\n';
+  try { fs.appendFileSync(LOG_PATH, line); } catch (_) {}
+}
+
+/* 老版本把设置/日志/脚本写在项目目录里：首次启动时复制到用户目录，原文件保留不动 */
+function migrateUserData() {
+  const pairs = [
+    [path.join(ROOT, 'settings.json'), path.join(USER_ROOT, 'settings.json')],
+    [path.join(ROOT, 'pet.log'), LOG_PATH],
+  ];
+  for (const [src, dst] of pairs) {
+    try {
+      if (fs.existsSync(src) && !fs.existsSync(dst)) {
+        fs.copyFileSync(src, dst);
+        log('[userdata] migrated ' + path.basename(src));
+      }
+    } catch (e) { log('[userdata] migrate failed ' + src + ' ' + e.message); }
+  }
+  try {
+    const oldDir = path.join(ROOT, 'mpl');
+    if (fs.existsSync(oldDir) && !fs.readdirSync(USER_MPL).some((f) => /\.mpl$/i.test(f))) {
+      for (const f of fs.readdirSync(oldDir).filter((f) => /\.mpl$/i.test(f))) {
+        fs.copyFileSync(path.join(oldDir, f), path.join(USER_MPL, f));
+        log('[userdata] migrated mpl/' + f);
+      }
+    }
+  } catch (e) { log('[userdata] migrate mpl failed ' + e.message); }
+}
+migrateUserData();
+
+process.on('uncaughtException', (e) => log('UNCAUGHT', e && e.stack || e));
+process.on('unhandledRejection', (e) => log('UNHANDLED', e && e.stack || e));
+
+// 默认 userData 在本机被重定向，Chromium 会崩，必须显式指到用户目录
+app.setPath('userData', path.join(USER_ROOT, 'userdata'));
+app.setPath('crashDumps', path.join(USER_ROOT, 'userdata', 'crash'));
+app.commandLine.appendSwitch('no-sandbox');
+log('boot pid=' + process.pid + ' electron=' + process.versions.electron + ' userRoot=' + USER_ROOT);
+
 /* ---------------- 用户设置（settings.json，跟 config.json 分开） ---------------- */
-const SETTINGS_PATH = path.join(ROOT, 'settings.json');
+const SETTINGS_PATH = path.join(USER_ROOT, 'settings.json');
 const DEFAULT_SETTINGS = {
   scale: config.scale || 1,
   idleInterval: 12,
