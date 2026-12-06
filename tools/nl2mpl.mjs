@@ -28,6 +28,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { SYSTEM as SYSTEM_SPEC, SPEC } from './mpl_spec.mjs';
+import { USER_MPL, ensureMplDir } from './user_paths.mjs';
 
 /* ------------------------------------------------------------------ 参数 */
 
@@ -163,7 +164,7 @@ async function materialize() {
     console.error('[nl2mpl] 收到空内容');
     process.exit(1);
   }
-  const file = OUT || path.join('mpl', 'gen_' + createHash('md5').update(text).digest('hex').slice(0, 8) + '.mpl');
+  const file = OUT || path.join(ensureMplDir(), 'gen_' + createHash('md5').update(text).digest('hex').slice(0, 8) + '.mpl');
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, text, 'utf8');
   console.log(`[nl2mpl] 已保存到 ${file}（${text.length} 字节）`);
@@ -189,7 +190,7 @@ if (target) {
   process.exit(0);
 }
 
-const outFile = OUT || path.join('mpl', 'gen_' + createHash('md5').update(String(PROMPT)).digest('hex').slice(0, 6) + '.mpl');
+const outFile = OUT || path.join(USER_MPL, 'gen_' + createHash('md5').update(String(PROMPT)).digest('hex').slice(0, 6) + '.mpl');
 
 // 2) agent 模式：不调用任何外部模型，把任务简报交给上层 AI，自己写 MPL
 if (API === 'agent') {
