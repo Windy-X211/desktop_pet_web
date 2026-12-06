@@ -1717,24 +1717,23 @@ function applyPeekPosition(ms) {
   const ppm = pxPerMeterNow() || 260;
   let anchorPx;
   if (peek.screen) {
-    /* 屏幕边缘：和窗口边缘同一套 —— 窗口只在开头摆一次，之后【再也不动】，
-     * 探头全靠模型在世界坐标里横移（peekWorldShift），屏外那半截由屏幕本身裁掉。
-     * 摆法：把「屏幕边线」放到模型当前所在的那一列（edgeLocal），
-     * 窗口因此有一侧伸到屏外 —— 那一段就是她躲进去之后待的地方。 */
-    if (peek.edgeLocal != null) {
-      peek.cmdY = Math.round(ty);
-      return;                                    // 已经摆好，之后一律不动窗口
+    // 与窗口边同一套阶段锚点：in 髋退边外，其余按头内缩；屏边只是不挂 SetWindowRgn 裁剪
+    if (peek.stage === 'in') {
+      const hp = boneScreen('hips');
+      if (!hp) return;
+      anchorPx = hp.x - inward * 0.34 * ppm;
+    } else {
+      const hd = boneScreen('head');
+      if (!hd) return;
+      anchorPx = hd.x - inward * peekInsetM() * ppm;
     }
-    const W = window.innerWidth;
-    const ref = boneScreen(peek.stage === 'in' ? 'hips' : 'head') || boneScreen('hips') || boneScreen('head');
-    if (!ref) return;
-    // 边线摆在她身子【外侧】3cm：此刻她整个人还在屏内，接着 'in' 阶段把自己挪到屏外
-    // 夹在窗口 40%~80% 处，保证屏外那一段够她整个人躲进去
-    const edgeLocal = Math.round(Math.max(W * 0.40, Math.min(W * 0.80, ref.x - inward * 0.03 * ppm)));
-    peek.edgeLocal = edgeLocal;
-    peek.cutOk = true;                           // 屏幕自己裁，不需要 SetWindowRgn
-    peek.lockAt = performance.now() + 260;       // 等窗口落稳再开始横移
-    const tx = Math.round(peek.anchorX - edgeLocal);
+    const tx = Math.round(peek.anchorX - anchorPx);
+    if (peek.edgeLocal == null) {
+      // 等价裁剪反推的局部列：边线在窗口内的 x；屏边无裁剪 res，用当前 bounds.x 算
+      peek.edgeLocal = Math.round(peek.anchorX - b.x);
+      peek.cutOk = true;                         // 屏幕自己裁，不需要 SetWindowRgn
+      peek.lockAt = performance.now() + 260;
+    }
     peek.cmdX = tx;
     peek.cmdY = Math.round(ty);
     try { window.pet.seatMove(tx, Math.round(ty), ms == null ? 320 : ms); } catch (_) {}
