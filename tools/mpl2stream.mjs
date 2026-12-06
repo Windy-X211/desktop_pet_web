@@ -639,6 +639,31 @@ if (arg('still')) {
   process.exit(0);
 }
 
+/* --bake-json <路径>：只烘焙不自播，写一份和 BVH 帧数据同构的 JSON
+ * （动画库的 MPL 条目走这条：主进程编译 → 渲染端当普通帧数据播） */
+if (arg('bake-json')) {
+  const name = main;
+  if (!anims.has(name)) throw new Error('没有这个 animation: ' + name);
+  const keys = anims.get(name);
+  const dur = keys[keys.length - 1].t;
+  const baked = bake(keys, poses, FPS, dur);
+  const out = {
+    format: 'euler',
+    interval_ms: Math.round(1000 / FPS),
+    fps: FPS,
+    duration_ms: Math.round(dur * 1000),
+    params: baked.params,
+    values: baked.rows.map((r) => r.map((v) => +v.toFixed(4))),
+    frames: baked.rows.length,
+    bones: baked.bones.length,
+    animation: name,
+  };
+  fs.writeFileSync(arg('bake-json'), JSON.stringify(out));
+  console.log(`[mpl] bake ${name} ${dur}s | ${baked.bones.length} 骨 / ${baked.params.length} 通道 / ${baked.rows.length} 帧`);
+  pet.close();
+  process.exit(0);
+}
+
 if (arg('play')) {
   const name = arg('play') === true ? main : arg('play');
   if (!anims.has(name)) throw new Error('没有这个 animation: ' + name);

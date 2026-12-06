@@ -21,8 +21,11 @@ description: |
      view_set / view_reset / view_get（轨道视角）、life_enable（待机大脑开关）
   8. 设置与模型：setting_get / setting_set（缩放、待机间隔、过渡、帧率、置顶、视线跟随、漫步）、
      model（切换 .vrm，落盘后自动重启）
-  9. anim_list / anim_play / anim_stop：动画库（BVH 帧数据 .json 与 VRMA 两套库，
-     anim_play 用 source=bvh|vrma 指定；目录在桌宠右键菜单「动画库」里选）
+  9. anim_list / anim_play / anim_stop：动画库（三套来源，anim_play 用 source=bvh|vrma|mpl 指定）
+     - bvh：帧数据 .json（目录见 settings.animDir）
+     - vrma：.vrma 文件（目录见 settings.vrmaDir）
+     - mpl：项目 mpl/ 目录下的 MPL 语义脚本，播之前由主进程编译成 euler 帧（首次约 1~2 秒，同文件按 mtime 缓存）
+     目录在桌宠右键菜单「动画库」里选；anim_list 会分别返回三套清单
   10. trace_start / trace_get：调试用，按帧记录动作层角度/权重，查姿态瞬跳
   11. raw：直接透传任意桌宠协议命令，参数用 args 传（调试用）
   12. mpl_play：把一段 **MPL 语义脚本** 直接编译成流式动画并播放（下面详述）。
@@ -171,8 +174,8 @@ parameters:
   - name: "source"
     type: string
     required: false
-    description: "anim_play 专用：动画库来源 \"bvh\"（json 帧数据）或 \"vrma\"（.vrma）。省略则沿用界面上一次的选择"
-    enum: ["bvh", "vrma"]
+    description: "anim_play 专用：动画库来源 \"bvh\"（json 帧数据）/ \"vrma\"（.vrma）/ \"mpl\"（项目 mpl/ 目录下的语义脚本，播放前由主进程现场编译）。省略则沿用界面上一次的选择"
+    enum: ["bvh", "vrma", "mpl"]
   - name: "n"
     type: integer
     required: false

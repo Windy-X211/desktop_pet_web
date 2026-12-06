@@ -713,7 +713,7 @@ def _dispatch(action: str, kw: dict) -> dict:
             return {"ok": False, "error": "anim_play 需要 name"}
         source = kw.get("source")
         return _call("anim.play", timeout=timeout, name=name,
-                     source=source if source in ("bvh", "vrma") else None)
+                     source=source if source in ("bvh", "vrma", "mpl") else None)
     if action == "anim_stop":
         return _call("anim.stop", timeout=timeout)
 
