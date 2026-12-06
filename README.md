@@ -203,3 +203,7 @@ test-client.js     协议自检
 - 本机 Electron 默认 userData 路径会让 Chromium 直接崩，代码里已强制指到 `<userRoot>/userdata`，不要删
 - `--no-sandbox` 是这台机器的必要参数（不带就静默退出）
 - 窗口坐在别的窗口标题栏上（Mate-Engine 的 window sitting）还没做，需要 Win32 前台窗口几何，属于下一步
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE) 开源。
