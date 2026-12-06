@@ -1,9 +1,11 @@
-// situp.mpl —— 仰卧起坐：先躺下，然后一直循环「起 → 落」
+// situp.mpl —— 仰卧起坐：先躺下 → 水平停一下 → 一口气抬起来 → 落回水平 → 一直循环
+//
+// 关键点：起身过程中**不设中间关键帧**。编译器在每两个关键帧之间做 ease-in-out，
+// 中间多放一个 curl 会让上身走到半路速度归零（看着像「抬一半停住、然后往下往上」）。
+// 所以整个起身只用 lying → sit_up 一段，靠 1.2~1.6 的重复 lying 做「水平停顿」。
 //
 // 躺下：hips 后折 90°（躯干横躺、胸口朝上），髋沉到贴地高度；
 //       双脚用 foot_l/r pin forward 钉在身前地面，膝盖由腿部 IK 自动屈起踩住地面。
-// 起坐：hips 角度从 -90° 收到 0°（躯干立起来），脊柱/胸再补前屈，手够膝。
-// 循环：躺下之后的部分放进 loop 段，一直重复；接缝两端都是同一个 lying 姿势。
 
 @pose stand {
   hips bend forward 0; spine bend forward 0; chest bend forward 0; neck bend forward 0; head bend forward 0;
@@ -22,15 +24,6 @@
   foot_l pin forward 0.42; foot_r pin forward 0.42;
 }
 
-// 起坐中段：上背离地约一半，双手前伸
-@pose curl {
-  hips move down 0.82, bend backward 45;
-  spine bend forward 18; chest bend forward 14; neck bend forward 4; head bend forward 6;
-  arm_l sway down 34, bend forward 40; arm_r sway down 34, bend forward 40;
-  elbow_l bend forward 20; elbow_r bend forward 20;
-  foot_l pin forward 0.42; foot_r pin forward 0.42;
-}
-
 // 顶点：坐直，双手够到膝盖
 @pose sit_up {
   hips move down 0.82, bend backward 0;
@@ -42,12 +35,11 @@
 
 @animation situp {
   0.0: stand;
-  1.2: lying;          // 躺下
-  1.8: curl;           // 起
-  2.4: sit_up;
-  3.0: curl;           // 落
-  3.6: lying;
-  loop 1.2..3.6;       // 之后一直循环这一个「起+落」（2.4 秒一次）
+  1.2: lying;          // 躺到水平
+  1.6: lying;          // 在水平位置停 0.4 秒
+  2.6: sit_up;         // 一口气抬到坐直（中间没有停顿的关键帧）
+  3.6: lying;          // 落回水平
+  loop 1.2..3.6;       // 之后一直循环「水平停顿 → 起 → 落」（2.4 秒一次）
 }
 
 main { situp; }
