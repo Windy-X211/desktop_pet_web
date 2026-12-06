@@ -1,10 +1,20 @@
 // petws.mjs —— 桌宠 WS 桥的最小客户端（给 MPL 工具链用）
 //   const pet = await connect(); await pet.call('ping'); await pet.close();
 // 协议见 README：发 {id,cmd,...}，收 {id,ok,result,error}
+//
+// 注意：WebSocket 全局对象是 Node 22 才有的。插件里 spawn 子进程用的是 Electron 自带的
+// node（20.x），那里没有全局 WebSocket，所以必须回落到依赖里的 ws 包，否则报
+// "ReferenceError: WebSocket is not defined"。
+
+let _WS = globalThis.WebSocket;
+if (!_WS) {
+  const m = await import('ws');
+  _WS = m.WebSocket || m.default;
+}
 
 export function connect(port = 8765) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    const ws = new _WS(`ws://127.0.0.1:${port}`);
     const pending = new Map();
     let seq = 0;
     const t = setTimeout(() => reject(new Error('ws connect timeout')), 5000);
