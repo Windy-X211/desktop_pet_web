@@ -87,6 +87,7 @@ window.addEventListener('resize', resize);
 /* ============================ 骨骼 ============================ */
 const BONES = new Map();  // name -> {name,node,restQ,restP,restS}
 const ALIAS = new Map();  // alias -> real bone name
+const RESTW = new Map();  // alias -> {q:[x,y,z,w], p:[x,y,z]} 绑定姿态下的世界朝向/位置（语义轴标定用，只读）
 
 const HUMAN_BONES = ['hips', 'spine', 'chest', 'upperChest', 'neck', 'head',
   'leftShoulder', 'leftUpperArm', 'leftLowerArm', 'leftHand',
@@ -2824,6 +2825,18 @@ async function loadModel() {
   camDist = (size.y * 0.62) / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
   applyZoom(settings.scale);
 
+  // 绑定姿态快照：给 MPL 语义轴标定用（bone.rest 只读命令）。
+  // 必须在这里采：模型尚未被 applyLife 摆过，且脚已落到 y=0。
+  RESTW.clear();
+  vrm.scene.updateMatrixWorld(true);
+  for (const [k, rawName] of ALIAS) {
+    const b = BONES.get(rawName);
+    if (!b) continue;
+    const q = b.node.getWorldQuaternion(new THREE.Quaternion());
+    const p = b.node.getWorldPosition(new THREE.Vector3());
+    RESTW.set(k, { q: [q.x, q.y, q.z, q.w], p: [p.x, p.y, p.z] });
+  }
+
   // normalized 骨骼表：生命周期由 vrm.update 内部驱动，我们只写姿态
   NORM.clear();
   NORM_REST.clear();
@@ -3578,15 +3591,20 @@ const ANIM_NICE = {
 };
 
 const anim = {
-  source: 'bvh',            // 'bvh' | 'vrma'
-  index: { bvh: null, vrma: null },
-  dirs: { bvh: '', vrma: '' },
-  err: { bvh: null, vrma: null },
+  source: 'bvh',            // 'bvh' | 'vrma' | 'mpl'
+  index: { bvh: null, vrma: null, mpl: null },
+  dirs: { bvh: '', vrma: '', mpl: '' },
+  err: { bvh: null, vrma: null, mpl: null },
   current: null, curSource: null, loop: false,
   cache: new Map(),         // BVH 帧数据
   clipCache: new Map(),     // VRMA AnimationClip
   action: null, clip: null, timer: null, token: 0, walkWas: true, finHandler: null
 };
+
+  if (anim.current || anim.action) return true;
+  if (state.stream && !seatClip.playing) return true;
+  return false;
+}
 
 /* VRMA 用独立的 loader（插件只对 .vrma 起作用，混进模型那个 loader 也没问题，
  * 但分开更干净，模型重载时不会互相影响） */
@@ -3610,7 +3628,9 @@ function renderAnimList() {
   if (!items.length) {
     const d = document.createElement('div');
     d.className = 'anim-empty';
-    d.textContent = err ? '读取失败：' + (err.message || err) : (anim.source === 'vrma' ? '还没有 .vrma 文件' : '动画库为空');
+    d.textContent = err ? '读取失败：' + (err.message || err)
+      : (anim.source === 'vrma' ? '还没有 .vrma 文件'
+        : anim.source === 'mpl' ? '还没有 .mpl 脚本' : '动画库为空');
     animListEl.appendChild(d);
     if (animCountEl) animCountEl.textContent = '0 个';
     return;
@@ -3620,8 +3640,12 @@ function renderAnimList() {
     const on = anim.current === key && anim.curSource === anim.source;
     const b = document.createElement('div');
     b.className = 'anim-item' + (on ? ' active' : '');
-    b.textContent = animLabel(key);
-    const bits = [key, (it.duration_ms / 1000).toFixed(1) + 's', (it.bones || '') + '骨'];
+    b.textContent = animLabel(key) + (it.loop ? ' ∞' : '');
+    const bits = [key, ((it.duration_ms || 0) / 1000).toFixed(1) + 's'];
+    if (it.loop) bits.push('尾段无限循环');
+    if (it.repeat) bits.push('内含 repeat 段');
+    if (it.bones) bits.push(it.bones + '骨');
+    if (it.poses) bits.push(it.poses + '姿势');
     if (it.frames) bits.push(it.frames + '帧');
     if (it.expressions) bits.push('表情' + it.expressions);
     b.title = bits.join('  ·  ');
@@ -3646,7 +3670,7 @@ async function loadAnimIndex(force) {
       anim.err[key] = e;
     }
   };
-  await Promise.all([grab('/anims/index.json', 'bvh'), grab('/vrma/index.json', 'vrma')]);
+  await Promise.all([grab('/anims/index.json', 'bvh'), grab('/vrma/index.json', 'vrma'), grab('/mpl/index.json', 'mpl')]);
   updateDirLabels();
   renderAnimList();
 }
@@ -3654,10 +3678,12 @@ async function loadAnimIndex(force) {
 /* ---------------- 面板开合 / 目录选择 ---------------- */
 const alibDirBvh = document.getElementById('alib-dir-bvh');
 const alibDirVrma = document.getElementById('alib-dir-vrma');
+const alibDirMpl = document.getElementById('alib-dir-mpl');
 
 function updateDirLabels() {
   if (alibDirBvh) { alibDirBvh.textContent = anim.dirs.bvh || '未选择'; alibDirBvh.title = anim.dirs.bvh || ''; }
   if (alibDirVrma) { alibDirVrma.textContent = anim.dirs.vrma || '未选择'; alibDirVrma.title = anim.dirs.vrma || ''; }
+  if (alibDirMpl) { alibDirMpl.textContent = anim.dirs.mpl || '未选择'; alibDirMpl.title = anim.dirs.mpl || ''; }
 }
 
 /* 整帧读一次 alpha，降采样成占据网格：用来判断面板会不会压住模型。
@@ -3887,11 +3913,71 @@ function beginAnimCommon() {
   anim.walkWas = walk.enabled !== false;
   if (walk.on) stopWalk();
   walk.enabled = false;
+  // 开播前先离开坐姿/躺姿/藏身：主动画和坐姿片共用流式通道，叠在一起会互相盖帧
 }
 
 async function playAnim(name) {
   if (anim.current === name && anim.curSource === anim.source) return stopAnim();
+  if (anim.source === 'mpl') return playMpl(name);
   return anim.source === 'vrma' ? playVrma(name) : playBvh(name);
+}
+
+/* MPL：脚本在渲染端跑不了，先让主进程编译成 euler 帧（/mpl/compile），
+ * 拿到后走和 BVH 完全相同的流式通道，收势/循环/停止都不用另写。 */
+async function playMpl(name) {
+  let data;
+  try {
+    const r = await fetch('/mpl/compile?name=' + encodeURIComponent(name), { cache: 'no-store' });
+    const j = await r.json().catch(() => null);
+    if (!j) throw new Error('HTTP ' + r.status);
+    if (!j.ok) throw new Error(j.error || '编译失败');
+    data = j;
+  } catch (e) {
+    say('MPL 编译失败：' + (e.message || e), 2600);
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+  beginAnimCommon();
+  stopAction();
+  anim.current = name;
+  anim.curSource = 'mpl';
+  resetStreamFade();
+  clearStreamNow();
+
+  const interval = data.interval_ms || 33;
+  const put = (values, repeat) => {
+    state.stream = newStream({
+      stream_data: { format: 'euler', params: data.params, values, interval, repeat, fade_ms: 200 }
+    });
+  };
+  const tok = anim.token;
+
+  if (data.loop && data.loop.from_ms > 0) {
+    /* 脚本自带 loop 段：先放前缀，到 from_ms 切成尾段并 repeat。
+     * 尾段必须挂在最后（编译器已强制），所以这里只是「切一次」，不会回到前缀。 */
+    const i0 = Math.max(1, Math.min(data.values.length - 1, Math.round(data.loop.from_ms / interval)));
+    put(data.values.slice(0, i0), false);
+    anim.timer = setTimeout(() => {
+      if (tok !== anim.token) return;
+      put(data.values.slice(i0), true);
+    }, i0 * interval);
+    renderAnimList();
+    return { ok: true, source: 'mpl', name, frames: data.values.length, duration_ms: data.duration_ms, bones: data.bones, loop_from: data.loop.from_ms };
+  }
+
+  if (data.loop) {
+    // from_ms 为 0：整条就是循环段
+    put(data.values, true);
+    renderAnimList();
+    return { ok: true, source: 'mpl', name, frames: data.values.length, duration_ms: data.duration_ms, bones: data.bones, loop_from: 0 };
+  }
+
+  put(data.values, anim.loop);
+  const durMs = interval * data.values.length;
+  if (!anim.loop) {
+    anim.timer = setTimeout(() => { if (tok === anim.token) pendingAnimEnd = true; }, durMs + 120);
+  }
+  renderAnimList();
+  return { ok: true, source: 'mpl', name, frames: data.values.length, duration_ms: Math.round(durMs), bones: data.bones, loop: anim.loop };
 }
 
 async function playBvh(name) {
@@ -4003,8 +4089,8 @@ for (const t of animTabs) {
   t.addEventListener('mousedown', (e) => e.stopPropagation());
 }
 
-/* 选动画库目录：改的是主进程 settings.animDir / vrmaDir，选完就地刷新清单 */
-for (const [id, kind] of [['alib-pick-bvh', 'bvh'], ['alib-pick-vrma', 'vrma']]) {
+/* 选动画库目录：改的是主进程 settings.animDir / vrmaDir / mplDir，选完就地刷新清单 */
+for (const [id, kind] of [['alib-pick-bvh', 'bvh'], ['alib-pick-vrma', 'vrma'], ['alib-pick-mpl', 'mpl']]) {
   const btn = document.getElementById(id);
   if (!btn) continue;
   btn.addEventListener('mousedown', (e) => e.stopPropagation());
@@ -4022,7 +4108,7 @@ for (const [id, kind] of [['alib-pick-bvh', 'bvh'], ['alib-pick-vrma', 'vrma']])
         anim.clipCache.clear();
         switchSource(kind);
         updateDirLabels();
-        say(`已切到${kind === 'vrma' ? ' VRMA ' : ' BVH '}目录：${(r.items || []).length} 个`, 1800);
+        say(`已切到${kind === 'vrma' ? ' VRMA ' : kind === 'mpl' ? ' MPL ' : ' BVH '}目录：${(r.items || []).length} 个`, 1800);
       } else if (r && !r.canceled) {
         say('目录切换失败：' + (r.error || '未知错误'), 2000);
       }
@@ -4032,6 +4118,8 @@ for (const [id, kind] of [['alib-pick-bvh', 'bvh'], ['alib-pick-vrma', 'vrma']])
   });
 }
 
+/* MPL 目录默认在用户数据目录里（<USER_ROOT>/mpl），点上面的「MPL 目录」可以换；
+ * 这里只保证切到 MPL 页时清单是新的 */
 const alibClose = document.getElementById('alib-close');
 if (alibClose) alibClose.addEventListener('click', (e) => { e.stopPropagation(); closeAnimLib(); });
 
@@ -4056,7 +4144,7 @@ if (animBtnLoop) animBtnLoop.addEventListener('click', () => {
     anim.current = null;
     stopAction();
     clearStreamNow();
-    if (src === 'vrma') playVrma(cur); else playBvh(cur);
+    if (src === 'vrma') playVrma(cur); else if (src === 'mpl') playMpl(cur); else playBvh(cur);
   }
   say(anim.loop ? '循环播放：开' : '循环播放：关', 1000);
 });
@@ -4077,6 +4165,15 @@ window.pet.onCommand(async (msg) => {
 
       case 'bone.list':
         return reply(true, { total: BONES.size, aliases: [...ALIAS.keys()], bones: [...BONES.keys()].slice(0, msg.limit || 400) });
+
+      /* 只读：绑定姿态下每根 humanoid 骨的世界朝向/位置，给 MPL 语义轴标定用 */
+      case 'bone.rest': {
+        const bones = {};
+        for (const [k, v] of RESTW) {
+          bones[k] = { q: v.q.map((n) => +n.toFixed(6)), p: v.p.map((n) => +n.toFixed(6)) };
+        }
+        return reply(true, { model: state.modelName, hipsY: RESTW.get('hips') ? +RESTW.get('hips').p[1].toFixed(4) : null, bones });
+      }
 
       case 'state.get':
         return reply(true, {
@@ -4132,12 +4229,14 @@ window.pet.onCommand(async (msg) => {
         return reply(true, {
           loop: anim.loop, source: anim.source, current: anim.current,
           bvh: { dir: anim.dirs.bvh, items: anim.index.bvh || [] },
-          vrma: { dir: anim.dirs.vrma, items: anim.index.vrma || [] }
+          vrma: { dir: anim.dirs.vrma, items: anim.index.vrma || [] },
+          mpl: { dir: anim.dirs.mpl, items: anim.index.mpl || [] }
         });
       }
 
       case 'anim.play': {
-        if (msg.source === 'bvh' || msg.source === 'vrma') switchSource(msg.source);
+        if (msg.source === 'bvh' || msg.source === 'vrma' || msg.source === 'mpl') switchSource(msg.source);
+        if (msg.source === 'mpl' && !anim.index.mpl) await loadAnimIndex();
         const r = await playAnim(msg.name || msg.anim);
         return reply(!!r && r.ok !== false, r, r && r.error);
       }

@@ -88,6 +88,7 @@ const DEFAULT_SETTINGS = {
   modelDir: config.modelDir || '',
   animDir: config.animDir || 'E:\\3d-animations\\bvh_stream',
   vrmaDir: config.vrmaDir || 'E:\\3d-animations\\vrma',
+  mplDir: config.mplDir || '',      // 空 = 用 <用户数据根>/mpl
   windowSit: true,
   edgeHang: true,
   lieWhileSit: false
@@ -260,6 +261,102 @@ function listVrma() {
   return { dir, items };
 }
 
+/* ---------------- MPL 语义脚本库 ----------------
+ * .mpl 不能用 BVH 那套直接读帧：它得先经 tools/mpl2stream.mjs 编译成 euler 帧。
+ * 所以这里做两件事：列目录（只扫文本，毫秒级）、按需编译（spawn 一次，结果按 mtime 缓存）。 */
+function mplDir() {
+  let d = String(settings.mplDir || '').trim().replace(/^["'“”\s]+/, '').replace(/["'“”\s]+$/, '');
+  return d || USER_MPL;
+}
+
+/* 从 @animation 块里取最大时间；解析不出来就按 0，面板只用来显示时长 */
+function mplDuration(src) {
+  const m = src.match(/@animation[\s\S]*?\{([\s\S]*?)\}/);
+  if (!m) return 0;
+  let max = 0;
+  for (const line of m[1].split(/[;\n]/)) {
+    const n = line.match(/([\d.]+)\s*:/);
+    if (n) max = Math.max(max, parseFloat(n[1]));
+  }
+  // repeat a..b n 会让后面整体顺延 (b-a)*(n-1)；loop 不改时长（尾段本来就落在最后）
+  const reps = m[1].match(/repeat\s+([\d.]+)\s*\.\.\s*([\d.]+)\s+(\d+)/g) || [];
+  for (const r of reps) {
+    const g = r.match(/repeat\s+([\d.]+)\s*\.\.\s*([\d.]+)\s+(\d+)/);
+    max += (parseFloat(g[2]) - parseFloat(g[1])) * (parseInt(g[3], 10) - 1);
+  }
+  return Math.round(max * 1000);
+}
+
+function listMpl() {
+  const dir = mplDir();
+  let files = [];
+  try { files = fs.readdirSync(dir).filter((f) => /\.mpl$/i.test(f)); } catch (_) { return { dir, items: [] }; }
+  const items = [];
+  for (const f of files.sort()) {
+    if (f.startsWith('_')) continue;      // _bad.mpl 之类草稿不上面板
+    const id = path.basename(f, '.mpl');
+    try {
+      const src = fs.readFileSync(path.join(dir, f), 'utf8');
+      const st = fs.statSync(path.join(dir, f));
+      items.push({
+        id, name: id, file: f,
+        duration_ms: mplDuration(src),
+        poses: (src.match(/@pose\s/g) || []).length,
+        loop: /(^|[\s;{])loop\s+[\d.]+\s*\.\./.test(src),        // 脚本自带尾段无限循环
+        repeat: /(^|[\s;{])repeat\s+[\d.]+\s*\.\./.test(src),    // 内含 repeat 段（面板时长不含展开量）
+        mtime: st.mtimeMs,
+      });
+    } catch (_) { /* 读不了跳过 */ }
+  }
+  return { dir, items };
+}
+
+const mplCache = new Map();   // file -> { mtime, data }
+
+/* 注意：必须用异步 spawn。WS 服务就跑在这个主进程里，spawnSync 会把事件循环钉住，
+ * 子进程连 127.0.0.1 时没人 accept，5 秒后报 "ws connect timeout"。 */
+function compileMpl(id) {
+  const dir = mplDir();
+  if (!/^[\w.-]+$/.test(id)) return Promise.resolve({ ok: false, error: '名字非法' });
+  const file = path.join(dir, id + '.mpl');
+  if (!fs.existsSync(file)) return Promise.resolve({ ok: false, error: '没有这个脚本：' + id });
+
+  const mtime = fs.statSync(file).mtimeMs;
+  const hit = mplCache.get(file);
+  if (hit && hit.mtime === mtime) return Promise.resolve(Object.assign({ ok: true, cached: true }, hit.data));
+
+  const tmp = path.join(app.getPath('temp'), 'mpl_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7) + '.json');
+  return new Promise((resolve) => {
+    const p = spawn(process.execPath, [
+      path.join(ROOT, 'tools', 'mpl2stream.mjs'), '--file', file, '--bake-json', tmp, '--port', String(config.wsPort || 8765)
+    ], { cwd: ROOT, env: Object.assign({}, process.env, { ELECTRON_RUN_AS_NODE: '1' }) });
+
+    let out = '';
+    p.stdout.on('data', (d) => (out += d));
+    p.stderr.on('data', (d) => (out += d));
+    const kill = setTimeout(() => { try { p.kill(); } catch (_) {} }, 25000);
+
+    p.on('close', (code) => {
+      clearTimeout(kill);
+      let data = null;
+      try { data = JSON.parse(fs.readFileSync(tmp, 'utf8')); } catch (_) { data = null; }
+      try { fs.unlinkSync(tmp); } catch (_) {}
+
+      if (!data) {
+        const raw = out.split('\n')
+          .filter((l) => l.trim() && !/^\s+at /.test(l) && !/registration_protocol_win/.test(l) && !/^Node\.js v/.test(l));
+        const errLine = raw.reverse().find((l) => /Error|错误|not defined|Cannot/.test(l)) || raw[0] || ('编译失败(退出码 ' + code + ')');
+        log('[mpl] compile fail ' + id + ': ' + errLine.trim());
+        return resolve({ ok: false, error: errLine.trim() });
+      }
+      log('[mpl] compiled ' + id + ' ' + data.duration_ms + 'ms ' + data.values.length + '帧');
+      mplCache.set(file, { mtime, data });
+      resolve(Object.assign({ ok: true, cached: false }, data));
+    });
+    p.on('error', (e) => { clearTimeout(kill); resolve({ ok: false, error: '启动编译器失败: ' + e.message }); });
+  });
+}
+
 function startStaticServer() {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
@@ -289,6 +386,21 @@ function startStaticServer() {
         const rel = urlPath.slice('/vrma/'.length);
         if (rel.includes('..') || rel.includes('/') || rel.includes('\\')) { res.writeHead(403); return res.end(); }
         return serveFile(res, path.join(base, rel));
+      }
+      /* MPL：/mpl/index.json 出清单，/mpl/compile?name=x 现场编译成 euler 帧 */
+      if (urlPath === '/mpl' || urlPath === '/mpl/' || urlPath === '/mpl/index.json') {
+        const body = Buffer.from(JSON.stringify(listMpl()), 'utf8');
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        return res.end(body);
+      }
+      if (urlPath === '/mpl/compile') {
+        const q = new URLSearchParams((req.url || '').split('?')[1] || '');
+        compileMpl(q.get('name') || '').then((out) => {
+          const body = Buffer.from(JSON.stringify(out), 'utf8');
+          res.writeHead(out.ok ? 200 : 500, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(body);
+        });
+        return;
       }
       if (urlPath === '/' || urlPath === '/index.html') {
         return serveFile(res, path.join(ROOT, 'renderer', 'index.html'));
@@ -512,31 +624,94 @@ ipcMain.handle('model-set', (_e, p) => {
 });
 
 /* ---------------- 动画库目录选择 ----------------
- * kind: 'bvh' → settings.animDir（帧数据 json），'vrma' → settings.vrmaDir（.vrma）
+ * kind: 'bvh' → settings.animDir（帧数据 json），'vrma' → settings.vrmaDir（.vrma），
+ *       'mpl' → settings.mplDir（MPL 语义脚本，默认在用户数据目录里）
  * 选完立刻把新目录的清单返回去，渲染进程不用再请求一次。 */
+const ANIM_KINDS = {
+  bvh: { key: 'animDir', title: '选择 BVH 帧数据文件夹（.json）', list: () => listAnims() },
+  vrma: { key: 'vrmaDir', title: '选择 VRMA 动画文件夹（.vrma）', list: () => listVrma() },
+  mpl: { key: 'mplDir', title: '选择 MPL 脚本文件夹（.mpl）', list: () => listMpl() },
+};
+
 function animDirKey(kind) {
-  return kind === 'vrma' ? 'vrmaDir' : 'animDir';
+  return (ANIM_KINDS[kind] || ANIM_KINDS.bvh).key;
 }
 
 function animDirNow(kind) {
-  return kind === 'vrma' ? vrmaDir() : animDir();
+  if (kind === 'vrma') return vrmaDir();
+  if (kind === 'mpl') return mplDir();
+  return animDir();
 }
 
 ipcMain.handle('anim-lib-pick', async (_e, kind) => {
-  const k = kind === 'vrma' ? 'vrma' : 'bvh';
+  const k = ANIM_KINDS[kind] ? kind : 'bvh';
+  const kd = ANIM_KINDS[k];
   let start = animDirNow(k);
   if (!start || !fs.existsSync(start)) start = app.getPath('home');
   const r = await dialog.showOpenDialog(win, {
-    title: k === 'vrma' ? '选择 VRMA 动画文件夹（.vrma）' : '选择 BVH 帧数据文件夹（.json）',
+    title: kd.title,
     defaultPath: start,
     properties: ['openDirectory']
   });
   if (r.canceled || !r.filePaths || !r.filePaths[0]) return { ok: false, canceled: true };
   const d = r.filePaths[0];
-  settings[animDirKey(k)] = d;
+  settings[kd.key] = d;
   writeSettings(settings);
   log('[anim-lib]', k, 'dir =', d);
-  return Object.assign({ ok: true, kind: k, items: [] }, k === 'vrma' ? listVrma() : listAnims());
+  return Object.assign({ ok: true, kind: k, items: [] }, kd.list());
+});
+
+/* ---------------- 用户数据：查看位置 / 打开目录 / 迁移 ----------------
+ * 迁移 = 把 settings.json 与 mpl/*.mpl 复制到新目录 + 把新目录写进 config.json.userRoot，
+ * 下次启动生效。Chromium 的 userdata（缓存）不搬：正在运行时里面全是锁文件，搬过去大概率半残，
+ * 新目录首次启动会自己重建。旧目录原样保留，确认无误后自己删。 */
+ipcMain.handle('userdata-info', () => {
+  let mplCount = 0;
+  try { mplCount = fs.readdirSync(mplDir()).filter((f) => /\.mpl$/i.test(f)).length; } catch (_) {}
+  return { root: USER_ROOT, mpl: mplDir(), mplCount, settings: SETTINGS_PATH, log: LOG_PATH };
+});
+
+ipcMain.handle('userdata-open', async () => {
+  try {
+    const r = await shell.openPath(USER_ROOT);
+    return r ? { ok: false, error: r } : { ok: true, root: USER_ROOT };
+  } catch (e) { return { ok: false, error: String(e.message || e) }; }
+});
+
+ipcMain.handle('userdata-migrate', async () => {
+  const r = await dialog.showOpenDialog(win, {
+    title: '选择新的用户数据目录',
+    defaultPath: USER_ROOT,
+    properties: ['openDirectory', 'createDirectory'],
+  });
+  if (r.canceled || !r.filePaths || !r.filePaths[0]) return { ok: false, canceled: true };
+  const dst = path.resolve(r.filePaths[0]);
+  if (dst === USER_ROOT) return { ok: false, error: '这就是当前目录，没有需要迁移的' };
+
+  let mplCount = 0;
+  try {
+    fs.mkdirSync(path.join(dst, 'mpl'), { recursive: true });
+    fs.mkdirSync(path.join(dst, 'userdata'), { recursive: true });
+    if (fs.existsSync(SETTINGS_PATH)) fs.copyFileSync(SETTINGS_PATH, path.join(dst, 'settings.json'));
+
+    let files = [];
+    try { files = fs.readdirSync(mplDir()).filter((f) => /\.mpl$/i.test(f)); } catch (_) {}
+    for (const f of files) {
+      const to = path.join(dst, 'mpl', f);
+      if (fs.existsSync(to)) continue;              // 目标已有同名脚本就不覆盖
+      fs.copyFileSync(path.join(mplDir(), f), to);
+      mplCount++;
+    }
+
+    const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    cfg.userRoot = dst;
+    fs.writeFileSync(configPath, JSON.stringify(cfg, null, 2));
+  } catch (e) {
+    log('[userdata] migrate failed ' + e.message);
+    return { ok: false, error: String(e.message || e) };
+  }
+  log('[userdata] migrate ->', dst, 'mpl:', mplCount);
+  return { ok: true, root: dst, from: USER_ROOT, mpl: mplCount, restart: true };
 });
 
 ipcMain.on('drag-window', (_e, { dx, dy }) => {
@@ -972,6 +1147,7 @@ async function handle(cmd) {
       return wrap(info.ok, info.result || { model: path.basename(config.model), engine: 'three.js' }, info.error);
     }
     case 'bone.list':
+    case 'bone.rest':
     case 'state.get':
     case 'trace.start':
     case 'trace.get':
@@ -1046,6 +1222,42 @@ async function handle(cmd) {
     case 'sys.shutdown':
       setTimeout(() => app.quit(), 100);
       return wrap(true, { bye: true });
+    // MPL 直传：{ cmd:'mpl.play', mpl:'<源码>', dry?:true, save?:'mpl/x.mpl' }
+    // 编译与校验全部交给 tools/nl2mpl.mjs（同一套解析器），这里只负责落盘和转发输出
+    case 'mpl.play': {
+      const src = String(cmd.mpl || cmd.text || '');
+      if (!src.trim()) return wrap(false, null, '缺少 mpl 字段（MPL 源码文本）');
+      const root = app.getAppPath();
+      const saveTo = cmd.save
+        ? (path.isAbsolute(String(cmd.save)) ? String(cmd.save) : path.join(USER_MPL, String(cmd.save)))
+        : null;
+      const tmp = saveTo || path.join(app.getPath('temp'), 'pet_mpl_' + Date.now() + '.mpl');
+      try {
+        fs.mkdirSync(path.dirname(tmp), { recursive: true });
+        fs.writeFileSync(tmp, src, 'utf8');
+      } catch (e) {
+        return wrap(false, null, '写临时文件失败: ' + e.message);
+      }
+      const args = ['tools/nl2mpl.mjs', '--submit', tmp];
+      if (!cmd.dry) args.push('--play');
+      if (cmd.out !== undefined) { /* 保留字段，暂未使用 */ }
+      return await new Promise((res) => {
+        const p = spawn(process.execPath, args, {
+          cwd: root,
+          env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        });
+        let out = '';
+        p.stdout.on('data', (d) => (out += d));
+        p.stderr.on('data', (d) => (out += d));
+        p.on('close', (code) => {
+          if (!saveTo) { try { fs.unlinkSync(tmp); } catch {} }
+          log('[mpl] ' + out.trim().split('\n').pop());
+          res(wrap(code === 0, { ok: code === 0, code, file: saveTo || null, log: out.trim() },
+            code === 0 ? undefined : out.trim().slice(-800)));
+        });
+        p.on('error', (e) => res(wrap(false, null, '启动 node 失败: ' + e.message)));
+      });
+    }
     case 'hover.state':
       return wrap(true, { lastPoll, capture: lastCapture });
     case 'window.bounds': {
