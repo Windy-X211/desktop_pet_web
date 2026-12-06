@@ -2,11 +2,11 @@
 
 > **AgentCluster 插件**：本目录已按 Dify 最小插件规范接入，`manifest.yaml` / `tool.yaml` / `tool.py` 三件套齐全。
 > 智能体调 `desktop_pet_web(action="launch")` 即拉起桌宠，`status` 查进程与桥，其余 action 直接驱动动作/表情/台词。
-> 自包含：`node_modules`（含 electron.exe）已随目录落盘，不需要联网也不需要 npm install。
+> 依赖安装：克隆后在项目目录执行 `npm install`，Electron、three.js 等依赖会落盘到 `node_modules`。
 >
 > 启动命令（等价于插件里的 launch）：
 > ```
-> cd /d "E:\appdata\AgentCluster\plugins\desktop_pet_web"
+> cd /d "<项目目录>"
 > set "PET_WS_PORT=8765" && set "PET_TCP_PORT=8766"
 > node_modules\electron\dist\electron.exe . --no-sandbox
 > ```
@@ -117,7 +117,7 @@ node test-client.js
 
 ```bash
 # 转成模型无关动作库（不需要指定 VRM）
-node tools/bvh2src.mjs --dir "E:\3d-animations\bvh" --out "E:\3d-animations\bvh_src"
+node tools/bvh2src.mjs --dir "<BVH 源目录>" --out "<动作输出目录>"
 ```
 
 运行时重定向在 `renderer/retarget.js`：
@@ -175,7 +175,7 @@ test-client.js     协议自检
 ```
 
 **用户数据不放在插件目录里**（插件会被更新覆盖），统一落在 `config.json` 的 `userRoot`，
-默认 `E:\appdata\desktop_pet_web`：
+默认位于本机用户数据目录（路径在 `config.json` 中可改）：
 
 ```
 <userRoot>/settings.json   用户偏好（自动生成）
