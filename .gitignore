@@ -15,4 +15,5 @@ _runtime.json
 # 编译产物（main.js 首次运行会用 csc 自动编译）
 tools/winscan.exe
 tools/zorder.exe
+tools/zorder_above.exe
 tools/rgn.exe
