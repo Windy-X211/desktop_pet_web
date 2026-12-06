@@ -351,7 +351,10 @@ function ik2(root, target, a, b, pole) {
   const alpha = Math.acos(cosA);
 
   let axis = new THREE.Vector3().crossVectors(dir, pole);
-  if (axis.lengthSq() < 1e-8) axis = new THREE.Vector3().crossVectors(dir, rest.up);
+  // 极点与骨骼方向接近平行时叉积退化（数值噪声主导轴向），关节会被甩到侧面/地下。
+  // 阈值放宽到 sin≈0.25（约 14°），并回退到上方向，保证躺姿时关节朝上鼓。
+  if (axis.length() < 0.25) axis = new THREE.Vector3().crossVectors(dir, rest.up);
+  if (axis.lengthSq() < 1e-8) axis = new THREE.Vector3().crossVectors(dir, rest.fwd);
   axis.normalize();
 
   const upperDir = dir.clone().applyAxisAngle(axis, alpha).normalize();
