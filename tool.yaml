@@ -34,33 +34,29 @@ description: |
   编译器负责姿态标定、落地校正、双骨 IK（脚踩地、手撑地）和逐帧烘焙。
   适合一次性的复杂动作（波比跳、俯卧撑、跳舞、挥手），比手写 stream_start 的 quat 帧可靠得多。
 
-  【MPL 语法】（严格按此，没有别的语句）
+  【MPL-DOC:BEGIN】（由 node tools/mpl_doc.mjs 从 tools/mpl_spec.mjs 生成，勿手改）
+  MPL 语法（严格按此，没有别的语句）：
   @pose <名字> { <语句>; <语句>; }
   @animation <名字> { <秒>: <pose名>; <秒>: <pose名>; }
   main { <animation名>; }
 
   语句形式：<骨骼> <动作> <方向> <数值>;
-  - 骨骼别名：hips, spine, chest, neck, head, shoulder_l/r, arm_l/r(上臂), elbow_l/r(前臂),
-    wrist_l/r(手), leg_l/r(大腿), knee_l/r(小腿), ankle_l/r(脚), foot_l/r(同 ankle), toe_l/r, hand_l/r(同 wrist)
-  - 同一骨骼多个动作用逗号连接，后续段可省略骨骼名：arm_l sway up 70, bend forward 6;
-  - 动作：bend（矢状面前后屈伸）、sway（冠状面外展/侧倾）、turn（绕竖轴转）、
-    move（位移，只对 hips，单位米）、reset
-  - 方向：bend → forward/backward；sway → up/down/left/right；turn → left/right；move → up/down/forward/backward
+  - 骨骼别名：hips, spine, chest, neck, head, shoulder_l/r, arm_l/r(上臂), elbow_l/r(前臂), wrist_l/r(手), leg_l/r(大腿), knee_l/r(小腿), ankle_l/r(脚), foot_l/r(同 ankle), toe_l/r, hand_l/r(同 wrist)
+  - 一段里换骨骼必须写骨骼名；同一骨骼的多个动作可以逗号连接，后续段可省略骨骼名
+  - 动作：bend（矢状面前后屈伸）、sway（冠状面外展/侧倾）、turn（绕竖轴转）、move（位移，只对 hips，单位米）、reset
+  - 方向：bend 用 forward/backward；sway 用 up/down/left/right；turn 用 left/right；move 用 up/down/forward/backward
   - 独立指令：ground on / ground off（脚是否踩地，默认 on）
-  - 接触点钉定：foot_l pin backward <米>（脚钉在身后地面）、wrist_l pin floor <米>（手钉在髋前 <米> 处地面，撑地用 0.30~0.45），
-    写了 pin 就交给 IK 反解大腿/小腿或上臂/前臂
-  - 角度单位是度；左右对称骨骼必须分别写两行（arm_l / arm_r）
+  - 接触点钉定：foot_l pin backward <米>、wrist_l pin floor <米>（米 = 髋前方距离，手落地用 0.30~0.45）
+  - 角度单位是度，左右对称骨骼要分别写两行
 
-  【必须遵守】
-  1. 绑定姿态是 T-pose：每个 pose 都要显式写手臂下垂角 `arm_l sway down 52, bend forward 4;`（举手写 `sway up 60~76`），
-     漏写会让手臂弹回水平位。
-  2. 站姿/蹲姿不要写 hips move：编译器自动反算髋高让脚踩地；只有腾空帧才 `ground off` + `hips move up`。
-  3. 撑地姿势要写 `hips move down 0.4~0.7` 配合 `wrist_l/r pin floor`，把肩膀降到手臂够得着的高度；
-     够不到时编译器会报 `欠=xx mm`，把 hips move down 调大或把 pin 值调小。
-  4. 时间轴第一个关键帧是自然站姿、最后一帧回到站姿；@animation 的时间单位是秒，必须递增。
-  5. 数值保守：关节角多在 0~90 度，膝盖弯曲 0~120，不要超过 150。
+  必须遵守：
+  1. 角色绑定姿态是 T-pose，所以每个 pose 都要显式写手臂下垂角：arm_l sway down 52, bend forward 4;  arm_r 同理（举手则写 sway up 60~76）
+  2. 站姿/蹲姿不要写 hips move，编译器会自动反算髋高让脚踩地；只有腾空帧才 ground off + hips move up
+  3. 撑地姿势要写 hips move down（0.4~0.7）配合 wrist pin，让肩膀降到手臂够得着地面的高度
+  4. 时间轴第一个关键帧应是自然站姿，最后一帧回到站姿，总时长按用户要求
+  5. 数值要保守：关节角大多在 0~90 度，膝盖弯曲 0~120，别写超过 150 的数
 
-  【MPL 示例：挥手 2.6 秒】直接作为 mpl 参数传即可
+  示例（挥手 2.6 秒）：
   @pose stand {
     hips bend forward 0; spine bend forward 0; chest bend forward 0; neck bend forward 0; head bend forward 0;
     arm_l sway down 52, bend forward 4; arm_r sway down 52, bend forward 4;
@@ -83,6 +79,7 @@ description: |
     0.0: stand; 0.4: wave_up; 0.7: wave_side; 1.0: wave_up; 1.3: wave_side; 1.6: wave_up; 2.0: stand; 2.6: stand;
   }
   main { wave; }
+  【MPL-DOC:END】
 
   调用：{"action":"mpl_play","mpl":"<上面整段>"}   → 返回 ok + 编译器日志（骨骼数/通道数/帧数）
   想先校验再播：先 {"action":"mpl_play","mpl":"...","dry":true}，通过后再去掉 dry。
