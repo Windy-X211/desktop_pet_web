@@ -51,6 +51,10 @@ description: |
   - 独立指令：ground on / ground off（脚是否踩地，默认 on）
   - 接触点钉定：foot_l pin backward <米>、wrist_l pin floor <米>（米 = 髋前方距离，手落地用 0.30~0.45）
   - 角度单位是度，左右对称骨骼要分别写两行
+  - 时间轴指令（写在 @animation 里，单独一行，不是 pose）：
+    repeat <起>..<止> <次数>   把这段原样重复 N 次，后面的动作时间自动顺延
+    loop <起>..<止>            这段无限循环，必须放在整条动画的结尾
+    两者都要求起止是已有关键帧的时间点，且段落首尾是同一个 pose（否则会跳帧）
 
   必须遵守：
   1. 角色绑定姿态是 T-pose，所以每个 pose 都要显式写手臂下垂角：arm_l sway down 52, bend forward 4;  arm_r 同理（举手则写 sway up 60~76）
@@ -58,6 +62,7 @@ description: |
   3. 撑地姿势要写 hips move down（0.4~0.7）配合 wrist pin，让肩膀降到手臂够得着地面的高度
   4. 时间轴第一个关键帧应是自然站姿，最后一帧回到站姿，总时长按用户要求
   5. 数值要保守：关节角大多在 0~90 度，膝盖弯曲 0~120，别写超过 150 的数
+  6. 用 repeat/loop 时，段落起止处要安排同一个 pose（例如 0.4 和 1.4 都写 squat），否则接缝会跳
 
   示例（挥手 2.6 秒）：
   @pose stand {
@@ -82,6 +87,17 @@ description: |
     0.0: stand; 0.4: wave_up; 0.7: wave_side; 1.0: wave_up; 1.3: wave_side; 1.6: wave_up; 2.0: stand; 2.6: stand;
   }
   main { wave; }
+
+  示例（挥手 3 遍后接原地小跳并一直循环）：
+  @animation wave_loop {
+    0.0: stand;
+    0.4: wave_up; 0.7: wave_side; 1.0: wave_up; 1.4: wave_side;   // 段首 0.4 与段尾 1.4 要同姿势才不跳
+    repeat 0.4..1.4 3;                                          // 这段播 3 遍（含本身），同样落在 1.4/2.4/3.4s
+    3.4: stand;
+    3.7: squat; 4.0: hop; 4.3: squat;                            // 3.7 与 4.3 同姿势，接缝才顺
+    loop 3.7..4.3;                                              // 之后一直循环这一段
+  }
+  main { wave_loop; }
   【MPL-DOC:END】
 
   调用：{"action":"mpl_play","mpl":"<上面整段>"}   → 返回 ok + 编译器日志（骨骼数/通道数/帧数）
