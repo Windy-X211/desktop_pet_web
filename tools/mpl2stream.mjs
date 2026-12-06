@@ -67,28 +67,99 @@ export function parseMPL(text) {
   const src = text.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
   const poses = new Map();
   const anims = new Map();
+  const loops = new Map();     // animation -> [a, b]（无限循环尾段，秒）
   let main = null;
   let m;
   const poseRe = /@pose\s+([A-Za-z_]\w*)\s*\{([\s\S]*?)\}/g;
   while ((m = poseRe.exec(src))) {
     poses.set(m[1], m[2].split(';').map((s) => s.trim()).filter(Boolean).map(parseStatement).filter(Boolean).flat());
   }
+  const dirRe = /^(repeat|loop)\s+([\d.]+)\s*\.\.\s*([\d.]+)(?:\s+(\d+))?$/;
   const animRe = /@animation\s+([A-Za-z_]\w*)\s*\{([\s\S]*?)\}/g;
   while ((m = animRe.exec(src))) {
     const keys = [];
+    const dirs = [];
     for (const line of m[2].split(';')) {
       const t = line.trim();
       if (!t) continue;
       const km = t.match(/^([\d.]+)\s*:\s*([A-Za-z_]\w*)$/);
-      if (!km) throw new Error('@animation 行不合法: ' + t);
-      keys.push({ t: Number(km[1]), pose: km[2] });
+      if (km) { keys.push({ t: Number(km[1]), pose: km[2] }); continue; }
+      const dm = t.match(dirRe);
+      if (dm) {
+        dirs.push({ type: dm[1], a: Number(dm[2]), b: Number(dm[3]), n: dm[4] ? Number(dm[4]) : null, raw: t });
+        continue;
+      }
+      throw new Error('@animation 行不合法: ' + t);
     }
     keys.sort((a, b) => a.t - b.t);
-    anims.set(m[1], keys);
+    const { list, loop } = expandKeys(keys, dirs);
+    anims.set(m[1], list);
+    if (loop) loops.set(m[1], loop);
   }
   const mm = src.match(/main\s*\{\s*([A-Za-z_]\w*)\s*;?\s*\}/);
   if (mm) main = mm[1];
-  return { poses, anims, main };
+  return { poses, anims, main, loops };
+}
+
+/* repeat <a>..<b> <次数>：把区间播 n 遍（含第一遍），之后的动作时间整体后移
+ * loop   <a>..<b>       ：区间无限循环，必须是整条动画的结尾
+ * 两条指令里的 a/b 都按**脚本里写的关键帧时间**解释（不是展开后的时间），
+ * 因此 repeat 也能写在 loop 前面，互不干扰。 */
+function expandKeys(keys, dirs) {
+  const orig = keys.map((k) => ({ ...k }));
+  const idx = (t) => orig.findIndex((k) => Math.abs(k.t - t) < 1e-6);
+  const reps = [];
+  let loopSpec = null;
+
+  for (const d of dirs) {
+    const ia = idx(d.a);
+    const ib = idx(d.b);
+    if (ia < 0 || ib < 0 || ia === ib) {
+      throw new Error(`${d.raw}：起止必须是已有关键帧时间点，且不能相同`);
+    }
+    if (orig[ia].pose !== orig[ib].pose) {
+      throw new Error(`${d.raw}：段首尾必须是同一个姿势（现在是 ${orig[ia].pose} → ${orig[ib].pose}），否则重复/回环时会跳帧`);
+    }
+    if (d.type === 'loop') {
+      if (loopSpec) throw new Error('一条动画只能有一个 loop 段');
+      if (ib !== orig.length - 1) {
+        throw new Error(`loop 段必须在动画结尾：现在 ${d.b}s 后面还有关键帧到 ${orig[orig.length - 1].t}s`);
+      }
+      loopSpec = { ia, ib, raw: d.raw };
+    } else {
+      const n = d.n == null ? 1 : d.n;
+      if (n < 2) throw new Error(`${d.raw}：次数要 ≥ 2（等于 1 没有意义）`);
+      if (reps.some((r) => !(ib < r.ia || ia > r.ib))) throw new Error(`${d.raw}：repeat 段之间不能重叠`);
+      reps.push({ ia, ib, n, raw: d.raw });
+    }
+  }
+  if (loopSpec && reps.some((r) => !(r.ib < loopSpec.ia || r.ia > loopSpec.ib))) {
+    throw new Error(`${loopSpec.raw}：loop 段不能和 repeat 段重叠`);
+  }
+
+  reps.sort((x, y) => x.ia - y.ia);
+  const out = [];
+  const mapped = new Map();      // 原始时间 -> 展开后时间
+  let shift = 0;
+  for (let i = 0; i < orig.length; i++) {
+    mapped.set(orig[i].t, +(orig[i].t + shift).toFixed(4));
+    out.push({ t: mapped.get(orig[i].t), pose: orig[i].pose });
+    const rep = reps.find((x) => x.ib === i);
+    if (rep && i === rep.ib) {
+      const span = orig[rep.ib].t - orig[rep.ia].t;
+      for (let r = 1; r < rep.n; r++) {
+        for (let j = rep.ia + 1; j <= rep.ib; j++) {
+          out.push({ t: +(orig[j].t + shift + span * r).toFixed(4), pose: orig[j].pose });
+        }
+      }
+      shift += span * (rep.n - 1);
+    }
+  }
+
+  out.sort((x, y) => x.t - y.t);
+  const dedup = out.filter((k, i) => i === 0 || Math.abs(k.t - out[i - 1].t) > 1e-6);
+  const loop = loopSpec ? [mapped.get(orig[loopSpec.ia].t), mapped.get(orig[loopSpec.ib].t)] : null;
+  return { list: dedup, loop };
 }
 
 /* ------------------------------------------------------- 模型语义轴标定 */
@@ -599,7 +670,7 @@ if (!FILE) {
   process.exit(1);
 }
 
-const { poses, anims, main } = parseMPL(fs.readFileSync(FILE, 'utf8'));
+const { poses, anims, main, loops } = parseMPL(fs.readFileSync(FILE, 'utf8'));
 const pet = await connect(PORT);
 const info = await pet.call('bone.rest');
 buildBasis(info.bones, info.hipsY);
@@ -607,7 +678,11 @@ console.log(`[mpl] 模型=${info.model} hipsY=${info.hipsY} 前向=(${rest.fwd.t
 
 if (arg('dump')) {
   console.log(`[mpl] pose=${poses.size} animation=${anims.size} main=${main}`);
-  for (const [n, k] of anims) console.log('  @animation', n, k.map((x) => `${x.t}s→${x.pose}`).join('  '));
+  for (const [n, k] of anims) {
+    const lp = loops.get(n);
+    console.log('  @animation', n, k.map((x) => `${x.t}s→${x.pose}`).join('  '));
+    if (lp) console.log(`      loop ${lp[0]}..${lp[1]}s（尾段无限循环）`);
+  }
   for (const [n, s] of poses) {
     const r = solvePose(s);
     const tag = r.ground ? '落地' : '腾空';
@@ -647,6 +722,7 @@ if (arg('bake-json')) {
   const keys = anims.get(name);
   const dur = keys[keys.length - 1].t;
   const baked = bake(keys, poses, FPS, dur);
+  const lp = loops.get(name) || null;
   const out = {
     format: 'euler',
     interval_ms: Math.round(1000 / FPS),
@@ -657,6 +733,8 @@ if (arg('bake-json')) {
     frames: baked.rows.length,
     bones: baked.bones.length,
     animation: name,
+    // 有 loop 段时：播到 from_ms 之后回跳到 from_ms 无限循环（渲染端切片，从帧号 i0 = from_ms/interval）
+    loop: lp ? { from_ms: Math.round(lp[0] * 1000), to_ms: Math.round(lp[1] * 1000) } : null,
   };
   fs.writeFileSync(arg('bake-json'), JSON.stringify(out));
   console.log(`[mpl] bake ${name} ${dur}s | ${baked.bones.length} 骨 / ${baked.params.length} 通道 / ${baked.rows.length} 帧`);
@@ -669,15 +747,35 @@ if (arg('play')) {
   if (!anims.has(name)) throw new Error('没有这个 animation: ' + name);
   const keys = anims.get(name);
   const dur = keys[keys.length - 1].t;
-  const baked = bake(keys, poses, FPS, dur);
+  const lp = loops.get(name) || null;
   const fade = Number(arg('fade', 200));
-  const r = await play(pet, baked, { fps: FPS, fade });
-  console.log(`[mpl] play ${name} ${dur}s | ${baked.bones.length} 骨 / ${baked.params.length} 通道 / ${baked.rows.length} 帧`, JSON.stringify(r));
-  if (arg('json')) {
-    fs.writeFileSync(arg('json'), JSON.stringify({ params: baked.params, interval: Math.round(1000 / FPS), rows: baked.rows }));
-    console.log('[mpl] wrote', arg('json'));
+
+  if (lp) {
+    // 尾段无限循环：先播前缀（0~a），到点再切成 loop 段并 repeat
+    const [a, b] = lp;
+    if (a > 1e-6) {
+      const head = keys.filter((k) => k.t <= a + 1e-6);
+      const hb = bake(head, poses, FPS, a);
+      await play(pet, hb, { fps: FPS, fade });
+      console.log(`[mpl] play ${name} 前缀 0~${a}s | ${hb.rows.length} 帧`);
+      await new Promise((res) => setTimeout(res, a * 1000));
+    }
+    const tailKeys = keys.filter((k) => k.t >= a - 1e-6).map((k) => ({ t: +(k.t - a).toFixed(4), pose: k.pose }));
+    const tb = bake(tailKeys, poses, FPS, b - a);
+    await play(pet, tb, { fps: FPS, fade, repeat: true });
+    console.log(`[mpl] play ${name} 尾段 ${a}~${b}s 循环 | ${tb.rows.length} 帧`);
+    await new Promise((res) => setTimeout(res, (b - a) * 1000 + 400));
+    if (!arg('keep')) await pet.call('stop_stream');
+  } else {
+    const baked = bake(keys, poses, FPS, dur);
+    const r = await play(pet, baked, { fps: FPS, fade });
+    console.log(`[mpl] play ${name} ${dur}s | ${baked.bones.length} 骨 / ${baked.params.length} 通道 / ${baked.rows.length} 帧`, JSON.stringify(r));
+    if (arg('json')) {
+      fs.writeFileSync(arg('json'), JSON.stringify({ params: baked.params, interval: Math.round(1000 / FPS), rows: baked.rows }));
+      console.log('[mpl] wrote', arg('json'));
+    }
+    await new Promise((res) => setTimeout(res, dur * 1000 + 500));
+    if (!arg('keep')) await pet.call('stop_stream');
   }
-  await new Promise((res) => setTimeout(res, dur * 1000 + 500));
-  if (!arg('keep')) await pet.call('stop_stream');
   pet.close();
 }
