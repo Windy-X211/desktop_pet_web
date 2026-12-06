@@ -465,6 +465,80 @@ function createWindow() {
   startHoverPoll();
 }
 
+/* ---------------- 置顶临时覆盖（坐窗口 / 躲窗口边） ----------------
+ * 附着到某个目标窗口上时，临时摘掉全局置顶（不动 settings.json，面板勾选仍是用户原值），
+ * 再用 Win32 把桌宠排到目标窗口上一层；脱离附着后按设置恢复置顶。
+ * 只在内存里记一个 hwnd，任务栏坐 / 左右边缘挂 / 屏幕边藏身不走这条。 */
+let pinOverride = null;        // { hwnd: string, lastRepin: number }
+let zAboveExeReady = undefined;
+
+function ensureZAboveExe() {
+  if (zAboveExeReady !== undefined) return zAboveExeReady;
+  const cs = path.join(ROOT, 'tools', 'zorder_above_src.cs');
+  const exe = path.join(ROOT, 'tools', 'zorder_above.exe');
+  if (!fs.existsSync(cs)) { log('[pin] 缺 tools/zorder_above_src.cs'); zAboveExeReady = null; return null; }
+  if (fs.existsSync(exe) && fs.statSync(exe).mtimeMs >= fs.statSync(cs).mtimeMs) { zAboveExeReady = exe; return exe; }
+  if (!fs.existsSync(CSC)) { log('[pin] 没有 csc，无法编译 zorder_above.exe'); zAboveExeReady = null; return null; }
+  try {
+    const r = require('child_process').spawnSync(CSC,
+      ['/nologo', '/target:exe', '/optimize+', '/out:' + exe, cs], { windowsHide: true, encoding: 'utf8' });
+    if (r.status === 0 && fs.existsSync(exe)) { log('[pin] 已编译 zorder_above.exe'); zAboveExeReady = exe; return exe; }
+    log('[pin] 编译失败 ' + String(r.stderr || r.stdout || '').slice(0, 200));
+  } catch (e) { log('[pin] 编译异常 ' + e.message); }
+  zAboveExeReady = null;
+  return null;
+}
+
+/* 把自身排到目标窗口上一层；节流 250ms，跟随拍次重复调用不会每拍 spawn */
+function repinAbove(force) {
+  if (!pinOverride || !win || win.isDestroyed()) return;
+  const now = Date.now();
+  if (!force && pinOverride.lastRepin && now - pinOverride.lastRepin < 250) return;
+  const exe = ensureZAboveExe();
+  if (!exe) return;
+  pinOverride.lastRepin = now;
+  let p;
+  try {
+    p = spawn(exe, [hwndString(), pinOverride.hwnd], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) { log('[pin] spawn 失败 ' + e.message); return; }
+  p.stdout.setEncoding('utf8');
+  p.stderr.setEncoding('utf8');
+  let out = '';
+  p.stdout.on('data', (d) => { out += d; });
+  p.stderr.on('data', (d) => { out += d; });
+  p.on('error', (e) => log('[pin] error ' + e.message));
+  p.on('close', (code) => { if (code !== 0) log('[pin] repin exit ' + code + ' ' + out.trim()); });
+}
+
+/* 按覆盖状态落置顶：覆盖中 → 摘顶并排到目标上一层；否则按设置 */
+function applyPin() {
+  if (!win || win.isDestroyed()) return;
+  if (pinOverride) {
+    win.setAlwaysOnTop(false);
+    repinAbove(true);
+  } else {
+    win.setAlwaysOnTop(!!settings.alwaysOnTop, 'screen-saver');
+  }
+}
+
+ipcMain.handle('pin-attach', (_e, m) => {
+  if (!win || win.isDestroyed()) return { ok: false, error: 'no window' };
+  const hwnd = m && m.hwnd != null ? String(m.hwnd) : null;
+  if (!hwnd) return { ok: false, error: 'no hwnd' };
+  const changed = !pinOverride || pinOverride.hwnd !== hwnd;
+  pinOverride = { hwnd, lastRepin: 0 };
+  applyPin();
+  log('[pin] attach hwnd=' + hwnd + (changed ? '' : ' (same)'));
+  return { ok: true, hwnd };
+});
+
+ipcMain.handle('pin-detach', () => {
+  if (pinOverride) log('[pin] detach hwnd=' + pinOverride.hwnd);
+  pinOverride = null;
+  applyPin();
+  return { ok: true };
+});
+
 /* ---------------- 渲染进程 RPC ---------------- */
 function callRenderer(cmd, timeout = 15000) {
   return new Promise((resolve) => {
@@ -538,7 +612,7 @@ ipcMain.handle('get-config', () => ({ model: modelPath(), scale: settings.scale 
 ipcMain.handle('get-settings', () => settings);
 ipcMain.handle('save-settings', (_e, s) => {
   settings = writeSettings(s);
-  if (win) win.setAlwaysOnTop(!!settings.alwaysOnTop, 'screen-saver');
+  applyPin();   // 附着覆盖期间保持摘顶，脱离后再按设置恢复
   return settings;
 });
 ipcMain.on('reload-app', () => { if (win) win.reload(); });
@@ -898,6 +972,7 @@ function applyPeekFollow() {
   if (Math.abs(nx - b.x) < 1 && Math.abs(ny - b.y) < 1) return;
   win.setPosition(nx, ny);
   notePos(nx, ny);
+  repinAbove();   // 藏身跟随：目标窗口挪动后顺带保底仍压在它上一层（内部节流）
 }
 
 ipcMain.handle('peek-follow', (_e, m) => {
@@ -1116,7 +1191,7 @@ ipcMain.handle('seat-move', (_e, o) => {
   const ms = Math.max(0, Math.min(800, Number(o && o.ms) || 0));
   if (seatTimer) { clearInterval(seatTimer); seatTimer = null; }
   const b = curBounds();
-  if (ms === 0) { win.setPosition(x, y); notePos(x, y); return { ok: true, to: { x, y }, bounds: curBounds() }; }
+  if (ms === 0) { win.setPosition(x, y); notePos(x, y); repinAbove(); return { ok: true, to: { x, y }, bounds: curBounds() }; }
   const t0 = Date.now();
   const step = () => {
     if (!win || win.isDestroyed()) { clearInterval(seatTimer); seatTimer = null; return; }
@@ -1126,7 +1201,7 @@ ipcMain.handle('seat-move', (_e, o) => {
     if (!Number.isFinite(nx) || !Number.isFinite(ny)) { clearInterval(seatTimer); seatTimer = null; return; }
     win.setPosition(nx, ny);
     notePos(nx, ny);
-    if (k >= 1) { clearInterval(seatTimer); seatTimer = null; }
+    if (k >= 1) { repinAbove(); clearInterval(seatTimer); seatTimer = null; }
   };
   seatTimer = setInterval(step, 16);
   step();

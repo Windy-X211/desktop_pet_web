@@ -1308,6 +1308,8 @@ function seatSnap(cand) {
   seat.edge = { x: cand.edgeX, y: cand.edgeY };
   /* 记住坐的是哪个窗口（hwnd）以及坐点在窗口内的相对位置，窗口挪动时跟着走 */
   seat.hwnd = cand.target.id != null ? cand.target.id : null;
+  /* 坐到别的窗口上：临时摘全局置顶，压到该窗口上一层（任务栏/边缘挂不摘顶） */
+  if (cand.mode === 'window' && seat.hwnd) { try { window.pet.pinAttach(seat.hwnd); } catch (_) {} }
   seat.rel = { dx: cand.edgeX - (Number(cand.target.x) || 0) };
   seat.lastRect = { x: cand.target.x, y: cand.target.y, w: cand.target.w, h: cand.target.h };
   seat.miss = 0;
@@ -1329,6 +1331,7 @@ function seatSnap(cand) {
 function seatStand(reason) {
   if (!seat.mode) return;
   console.log('[seat] stand (' + (reason || '') + ')');
+  try { window.pet.pinDetach(); } catch (_) {}
   seat.mode = null;
   seat.lying = false;
   seat.candidate = null;
@@ -1902,6 +1905,8 @@ function peekStart(anchor) {
   peek.anchorX = anchor.anchorX;
   peek.screen = anchor.screen;
   peek.hwnd = anchor.hwnd;
+  /* 贴窗口边藏身：摘全局置顶并压到该窗口上一层；屏幕边藏身不走这条 */
+  if (!anchor.screen && anchor.hwnd != null) { try { window.pet.pinAttach(anchor.hwnd); } catch (_) {} }
   peek.missAt = 0;
   peek.w = 0;
   peek.gripW = 0;
@@ -1973,6 +1978,7 @@ function peekShapeClear() {
 function peekStop(reason) {
   if (!peek.on) return;
   console.log('[peek] stop (' + (reason || '') + ')');
+  try { window.pet.pinDetach(); } catch (_) {}
   peek.zAt = 0;
   peek.on = false;
   peekShapeClear();               // 先关形状再出来，否则人会被裁在边外看不见
