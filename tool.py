@@ -26,8 +26,27 @@ _APP_DIR = _PLUGIN_DIR
 _MAIN_JS = _APP_DIR / "main.js"
 _ELECTRON = _APP_DIR / "node_modules" / "electron" / "dist" / "electron.exe"
 _CONFIG = _APP_DIR / "config.json"
-_SETTINGS = _APP_DIR / "settings.json"
-_RUNTIME = _APP_DIR / "_runtime.json"
+
+
+def _user_root() -> Path:
+    """用户数据根目录，与 main.js 同一套规则：环境变量 > config.json.userRoot > 默认。"""
+    env = os.environ.get("PET_USER_ROOT")
+    cfg = {}
+    try:
+        cfg = json.loads(_CONFIG.read_text("utf-8"))
+    except Exception:
+        pass
+    return Path(env or cfg.get("userRoot") or r"E:\appdata\desktop_pet_web")
+
+
+_USER_ROOT = _user_root()
+try:
+    _USER_ROOT.mkdir(parents=True, exist_ok=True)
+except Exception:
+    pass
+_SETTINGS = _USER_ROOT / "settings.json"
+_PET_LOG = _USER_ROOT / "pet.log"
+_RUNTIME = _APP_DIR / "_runtime.json"     # 进程状态，跟着插件目录走
 _LOG = _APP_DIR / "_plugin.log"
 
 _NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -358,7 +377,7 @@ def _start(force: bool = False, ws_port=None, tcp_port=None) -> dict:
     env["PET_TCP_PORT"] = str(tcp)
     env.setdefault("ELECTRON_ENABLE_LOGGING", "0")
 
-    logf = open(_APP_DIR / "pet.log", "ab")
+    logf = open(_PET_LOG, "ab")
     try:
         proc = subprocess.Popen(
             [str(_ELECTRON), ".", "--no-sandbox"],
@@ -388,7 +407,7 @@ def _start(force: bool = False, ws_port=None, tcp_port=None) -> dict:
             return {
                 "ok": False, "stage": "boot", "pid": proc.pid,
                 "error": "桌宠启动后立即退出（exit=%s）" % proc.returncode,
-                "log": _tail(_APP_DIR / "pet.log"),
+                "log": _tail(_PET_LOG),
             }
         if _ping(tcp, timeout=0.8):
             ready = True
@@ -399,7 +418,7 @@ def _start(force: bool = False, ws_port=None, tcp_port=None) -> dict:
         return {
             "ok": False, "stage": "boot", "pid": proc.pid, "tcp_port": tcp,
             "error": "45s 内控制桥没起来（窗口可能卡在模型加载）",
-            "log": _tail(_APP_DIR / "pet.log"),
+            "log": _tail(_PET_LOG),
             "command": launch_command(ws, tcp),
         }
 

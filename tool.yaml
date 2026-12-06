@@ -24,7 +24,7 @@ description: |
   9. anim_list / anim_play / anim_stop：动画库（三套来源，anim_play 用 source=bvh|vrma|mpl 指定）
      - bvh：帧数据 .json（目录见 settings.animDir）
      - vrma：.vrma 文件（目录见 settings.vrmaDir）
-     - mpl：项目 mpl/ 目录下的 MPL 语义脚本，播之前由主进程编译成 euler 帧（首次约 1~2 秒，同文件按 mtime 缓存）
+     - mpl：用户数据目录下 mpl\ 里的 MPL 语义脚本（默认 E:\appdata\desktop_pet_web\mpl，可在动画库面板里换目录），播之前由主进程编译成 euler 帧（首次约 1~2 秒，同文件按 mtime 缓存）
      目录在桌宠右键菜单「动画库」里选；anim_list 会分别返回三套清单
   10. trace_start / trace_get：调试用，按帧记录动作层角度/权重，查姿态瞬跳
   11. raw：直接透传任意桌宠协议命令，参数用 args 传（调试用）
@@ -174,7 +174,7 @@ parameters:
   - name: "source"
     type: string
     required: false
-    description: "anim_play 专用：动画库来源 \"bvh\"（json 帧数据）/ \"vrma\"（.vrma）/ \"mpl\"（项目 mpl/ 目录下的语义脚本，播放前由主进程现场编译）。省略则沿用界面上一次的选择"
+    description: "anim_play 专用：动画库来源 \"bvh\"（json 帧数据）/ \"vrma\"（.vrma）/ \"mpl\"（用户数据目录里的语义脚本，播放前由主进程现场编译）。省略则沿用界面上一次的选择"
     enum: ["bvh", "vrma", "mpl"]
   - name: "n"
     type: integer
@@ -271,7 +271,7 @@ parameters:
   - name: "save"
     type: string
     required: false
-    description: "mpl_play 专用：把脚本保存到项目内相对路径（如 mpl/wave.mpl）。省略则用临时文件，播完即丢"
+    description: "mpl_play 专用：把脚本另存一份（绝对路径，如 E:\\appdata\\desktop_pet_web\\mpl\\wave.mpl）。省略则用临时文件，播完即丢"
 
   - name: "cmd"
     type: string
