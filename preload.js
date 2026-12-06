@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('pet', {
   walkMove: (x) => ipcRenderer.send('walk-move', x),
   walkStop: () => ipcRenderer.invoke('walk-stop'),
   windowBounds: () => ipcRenderer.invoke('window-bounds'),
+  uiBounds: () => ipcRenderer.invoke('ui-bounds'),
   winRects: () => ipcRenderer.invoke('win-rects'),
   onWinRects: (fn) => ipcRenderer.on('win-rects', (_e, r) => fn(r)),
   seatMove: (x, y, ms) => ipcRenderer.invoke('seat-move', { x, y, ms }),

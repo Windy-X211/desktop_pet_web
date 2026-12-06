@@ -16,6 +16,5 @@
   "lieWhileSit": true,
   "motionLayer": true,
   "seatLiftPx": 0,
-  "peekEdges": true,
-  "peekWindowEdge": true
+  "peekEdges": true
 }

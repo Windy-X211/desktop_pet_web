@@ -170,7 +170,12 @@ class _Client:
             if remain <= 0:
                 raise TimeoutError("桌宠应答超时")
             self._sock.settimeout(min(remain, 5.0))
-            chunk = self._sock.recv(65536)
+            try:
+                chunk = self._sock.recv(65536)
+            except socket.timeout:
+                # 5s 只是「一次 recv 的窗口」，不是总预算：桌宠在跑长命令（MPL 播放、
+                # 模型加载）时会静默十几秒，这里继续等到 deadline，别当成连不上。
+                continue
             if not chunk:
                 raise ConnectionError("桌宠关掉了连接")
             self._buf += chunk
@@ -245,6 +250,8 @@ def _call(cmd: str, timeout: float = 25.0, **payload) -> dict:
     port = rt.get("tcp_port") or _cfg().get("tcpPort") or _DEFAULT_TCP
     try:
         return _client_for(int(port)).call(cmd, timeout=timeout, **payload)
+    except (TimeoutError, socket.timeout) as e:
+        return {"ok": False, "error": "桌宠在跑但应答超时（tcp %s）：%s。命令可能仍在执行，先调 status 看状态，别急着重 launch。" % (port, e)}
     except Exception as e:
         return {"ok": False, "error": "连不上桌宠（tcp %s）：%s。先调 launch。" % (port, e)}
 
@@ -753,7 +760,8 @@ def _dispatch(action: str, kw: dict) -> dict:
         if kw.get("save"):
             payload["save"] = str(kw.get("save"))
         # 编译在桌宠的 Node 侧做，可能比普通命令慢，给足超时
-        return _call("mpl.play", timeout=max(timeout, 20.0), **payload)
+        # （mpl.play 现在「已开始播放」就回包，不再等整段动画播完，见 main.js）
+        return _call("mpl.play", timeout=max(timeout, 30.0), **payload)
 
     if action == "raw":
         cmd = kw.get("cmd")

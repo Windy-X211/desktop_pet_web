@@ -55,11 +55,13 @@ export function createMotionLayer() {
       if (has('spine')) addEuler(resolve, 'spine', br, 0, 0);
       if (has('chest')) addEuler(resolve, 'chest', br * 0.6, 0, 0);
 
-      /* 2) 视线：权重与 applyLife 一致，头 0.6/0.65、颈 0.3/0.3 */
+      /* 2) 视线：权重与 applyLife 一致，头 0.6/0.65、颈 0.3/0.3；
+         lookScale 为主动画期间的弱跟随缩放（1 = 全权重） */
       const lk = ctx.look;
+      const ls = ctx.lookScale == null ? 1 : ctx.lookScale;
       if (lk && (Math.abs(lk.yaw) > 0.05 || Math.abs(lk.pitch) > 0.05)) {
-        if (has('head')) addEuler(resolve, 'head', lk.pitch * 0.6, lk.yaw * 0.65, 0);
-        if (has('neck')) addEuler(resolve, 'neck', lk.pitch * 0.3, lk.yaw * 0.3, 0);
+        if (has('head')) addEuler(resolve, 'head', lk.pitch * 0.6 * ls, lk.yaw * 0.65 * ls, 0);
+        if (has('neck')) addEuler(resolve, 'neck', lk.pitch * 0.3 * ls, lk.yaw * 0.3 * ls, 0);
       }
 
       /* 3) 末端阻尼：目标就是当前 raw 姿态，曲线跟随上去 */

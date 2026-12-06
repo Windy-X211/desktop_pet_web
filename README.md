@@ -22,6 +22,14 @@ AI 侧（AgentCluster）通过 WS/TCP 发送流式骨骼数据即可驱动它做
 - 协议：`ws://127.0.0.1:8765` + 裸 TCP `127.0.0.1:8766`（JSON-lines），与 `model3d_control` 对齐
 - 已验证：涂山小玉 1.02（VRM 1.0，600 骨骼）加载正常，流式通道、动作、表情、字幕全部返回 ok
 
+## 接入任意 Agent（MCP）
+
+本插件原生通过 AgentCluster 的 WS/TCP 桥被调用。若要在 **Cursor、VS Code、Claude Code 等任意支持 MCP 的 Agent 软件**中直接驱动桌宠，可配合同一 GitHub 账号下的 [AC-plugin-to-mcp](https://github.com/Windy-X211/AC-plugin-to-mcp) 仓库（即 `AC_plugin_to_mcp`）：
+
+- 它把 AgentCluster 插件三件套（`manifest.yaml` / `tool.yaml` / `tool.py`）转接成标准 MCP（Streamable HTTP）服务，每个插件一个独立端点；
+- 启动服务后选中本插件目录，复制生成的 `mcpServers` 配置片段填入 MCP 客户端，外部 Agent 即可直接调用桌宠的动作、表情、台词等工具；
+- 服务端固定监听 `127.0.0.1`，仅本机可用，不对外网暴露。
+
 ## 启动
 
 双击 `启动桌宠.bat`，或：

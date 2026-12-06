@@ -178,6 +178,8 @@
     <div class="mi" data-act="view">重置视角</div>
     <div class="mi" data-act="sit">坐上去 / 站起来</div>
     <div class="mi" data-act="peek">躲到边上 / 出来</div>
+    <div class="mi" data-act="peek-deep">躲深一点（+）</div>
+    <div class="mi" data-act="peek-shallow">躲浅一点（−）</div>
     <div class="mi" data-act="lift-up">坐高一点（+6px）</div>
     <div class="mi" data-act="lift-down">坐低一点（−6px）</div>
     <div class="sep"></div>
@@ -250,22 +252,22 @@
       <label>手部跟随光标 <input id="s-handfollow" type="checkbox" /></label>
     </div>
     <div class="row">
+      <label>脚部跟随光标 <input id="s-footfollow" type="checkbox" /></label>
+    </div>
+    <div class="row">
       <label>自己在桌面上走动 <input id="s-walk" type="checkbox" /></label>
     </div>
     <div class="row">
       <label>靠近窗口能坐上去 <input id="s-sit" type="checkbox" /></label>
     </div>
     <div class="row">
-      <label>屏幕左右边缘能挂 <input id="s-hang" type="checkbox" /></label>
+      <label>贴近边缘可依靠 <input id="s-hang" type="checkbox" /></label>
     </div>
     <div class="row">
       <label>坐久了会躺下 <input id="s-lie" type="checkbox" /></label>
     </div>
     <div class="row">
-      <label>靠边会藏起来露头 <input id="s-peek" type="checkbox" /></label>
-    </div>
-    <div class="row">
-      <label>窗口左右边框也能贴 <input id="s-peekwin" type="checkbox" /></label>
+      <label>靠边藏身露头（含窗口边） <input id="s-peek" type="checkbox" /></label>
     </div>
     <div class="row">
       <label>模型路径</label>

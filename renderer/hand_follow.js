@@ -35,6 +35,106 @@ const POLE_OUT = 1.0;
 const POLE_BACK = 0.55;
 const POLE_DOWN = 0.25;
 
+/* ---- 坐/躺姿：同样改成「方向 + 距离」定姿势 ----
+ * 位置盒换成关节角之后，肩的朝向按 ROM 夹、肘的屈曲由「肩→腕距离」唯一确定，
+ * 两者都合法，所以任意光标位置都能解出一个不反关节的姿势，手也是真的到得了。 */
+const SHOULDER_FLEX = 2.55;  // 肩前屈 ≈ 146°（躺着能把手举到头顶上方）
+const SHOULDER_EXT = 0.70;   // 肩后伸 ≈ 40°
+const SHOULDER_ABD = 2.00;   // 肩外展 ≈ 115°
+const SHOULDER_ADD = 0.55;   // 肩内收 ≈ 31°
+const SEAT_HAND_SINK = 0.03; // 坐/躺姿手往下压的余地（不穿桌面/床面）
+const SEAT_FWD_MIN = -0.06;  // 坐/躺姿手最多能落在胸中面之后多少（米）：再往后就是「背手」/穿床
+
+/* ---- 扭转限位 ----
+ * IK 只保证「骨骼朝哪指」，绕骨轴的自转它不管；大臂一转，前臂和手掌会跟着整条滚过去。
+ * 这里按「相对静息姿势新增了多少自转」夹住：前臂 ≈10°、手腕 ≈20°。 */
+const UPPERARM_TWIST = 0.14;      // 大臂绕自身骨轴 ≈ 8°（肩内外旋；之前完全没限）
+const UPPERARM_TWIST_SEAT = 0.10;
+const ARM_TWIST = 0.18;
+const ARM_TWIST_SEAT = 0.12;
+const WRIST_TWIST = 0.35;
+const WRIST_TWIST_SEAT = 0.24;
+
+/* ---- 身体坐标系（同上：站着与世界轴重合，坐/躺跟着身体走） ---- */
+const BFH = {
+  up: new THREE.Vector3(0, 1, 0),
+  out: new THREE.Vector3(1, 0, 0),
+  fwd: new THREE.Vector3(0, 0, 1),
+  ok: false
+};
+const _bfA = new THREE.Vector3();
+const _bfB = new THREE.Vector3();
+const _bfC = new THREE.Vector3();
+const _bfQ = new THREE.Quaternion();
+
+function updateBodyFrame(nodes, scene) {
+  const hips = nodes.get('hips');
+  if (!hips) { BFH.ok = false; return BFH; }
+  const torso = nodes.get('chest') || nodes.get('spine');
+  if (torso) {
+    hips.getWorldPosition(_bfA);
+    torso.getWorldPosition(_bfB).sub(_bfA);
+    if (_bfB.lengthSq() > 1e-6) BFH.up.copy(_bfB).normalize();
+    else BFH.up.set(0, 1, 0).transformDirection(scene.matrixWorld);
+  } else {
+    BFH.up.set(0, 1, 0).transformDirection(scene.matrixWorld);
+  }
+  BFH.out.set(1, 0, 0).transformDirection(scene.matrixWorld);
+  BFH.out.addScaledVector(BFH.up, -BFH.out.dot(BFH.up));
+  /* 躺姿下躯干轴会转到「模型 X」方向，世界 X 去掉躯干分量只剩几厘米残差，
+   * 归一化后方向由浮点噪声决定，残差一翻号整条胳膊就按镜像解算 —— 看着就是关节被拧过去。
+   * 残差过短时改用 hips 自己的 X 轴，并与残差同号。 */
+  if (BFH.out.lengthSq() < 0.0625) {
+    hips.getWorldQuaternion(_bfQ);
+    _bfC.set(1, 0, 0).applyQuaternion(_bfQ);
+    _bfC.addScaledVector(BFH.up, -_bfC.dot(BFH.up));
+    if (_bfC.lengthSq() > 1e-4) {
+      if (_bfC.dot(BFH.out) < 0) _bfC.negate();
+      BFH.out.copy(_bfC);
+    }
+  }
+  if (BFH.out.lengthSq() < 1e-6) BFH.out.set(1, 0, 0).transformDirection(scene.matrixWorld);
+  BFH.out.normalize();
+  BFH.fwd.copy(BFH.out).cross(BFH.up).normalize();
+  BFH.ok = true;
+  return BFH;
+}
+
+/* 绕 axis 的扭转角（有符号） */
+function twistAngle(q, axis) {
+  let d = q.x * axis.x + q.y * axis.y + q.z * axis.z;
+  let w = q.w;
+  /* 四元数 q 与 -q 是同一个朝向。w 为负时 2*atan2 会绕到 ±360° 那一支，
+   * 夹取就会按「差 346°」去补转，等于猛拧一下。先统一到 (-180°, 180°]。 */
+  if (w < 0) { d = -d; w = -w; }
+  return 2 * Math.atan2(d, w);
+}
+
+/* 限制骨骼绕自身骨轴的自转（世界空间版）。
+ * 必须用世界朝向对比：大臂一转，前臂的「本地角」可能一点没变，
+ * 但整条手臂在世界里已经滚过去了 —— 只在本地量会一直量到 0，夹取永远不触发。
+ * 绕当前骨向补反向扭转，子节点位置不动，只把滚转压回去。 */
+function clampWorldTwist(node, child, restWorldQ, max) {
+  if (!node || !child || !restWorldQ || !(max > 0)) return;
+  node.updateWorldMatrix(true, false);
+  child.updateWorldMatrix(true, false);
+  const A = node.getWorldPosition(_tvA);
+  const B = child.getWorldPosition(_tvB);
+  const axis = _tvB.sub(A);
+  if (axis.lengthSq() < 1e-10) return;
+  axis.normalize();
+
+  const qW = node.getWorldQuaternion(_tqA);
+  const rel = twistAngle(_tqB.copy(qW).multiply(_tqC.copy(restWorldQ).invert()), axis);
+  if (Math.abs(rel) <= max) return;
+
+  const ang = THREE.MathUtils.clamp(rel, -max, max) - rel;
+  _tqD.setFromAxisAngle(axis, ang);
+  const pq = node.parent.getWorldQuaternion(_tqB);
+  node.quaternion.premultiply(_tqC.copy(pq).invert().multiply(_tqD).multiply(pq)).normalize();
+  node.updateWorldMatrix(false, true);
+}
+
 /* ---- 手掌形态：握手的半握拳 ----
  * 每根手指三节各自的弯曲角（弧度，约 52°/63°/29°），拇指另算。
  * 只弯手指，不动手腕：手腕朝向由 IK 决定，硬掰会破坏「顺着光标」的观感。 */
@@ -72,6 +172,7 @@ const _clampV = new THREE.Vector3();
 const _shL = new THREE.Vector3();
 const _bodyL = new THREE.Vector3();
 const _elbL = new THREE.Vector3();
+const _elbF = new THREE.Vector3();
 const _outW = new THREE.Vector3();
 const _fwdW = new THREE.Vector3();
 const _upW = new THREE.Vector3();
@@ -83,6 +184,12 @@ const _scale = new THREE.Vector3();
 const _q1 = new THREE.Quaternion();
 const _q2 = new THREE.Quaternion();
 const _q3 = new THREE.Quaternion();
+const _tvA = new THREE.Vector3();
+const _tvB = new THREE.Vector3();
+const _tqA = new THREE.Quaternion();
+const _tqB = new THREE.Quaternion();
+const _tqC = new THREE.Quaternion();
+const _tqD = new THREE.Quaternion();
 const IDENT = new THREE.Quaternion();
 
 /* 每只手的测量结果（复用对象，避免每帧 new） */
@@ -145,6 +252,58 @@ function clampToReachable(targetWorld, scene, shLocal, bodyX, outwardSign) {
   return scene.localToWorld(out);
 }
 
+/* 坐/躺姿：用「肩→腕」的方向 + 距离定姿势，不再用位置盒。
+ * 方向按肩 ROM 夹（前屈/后伸/外展/内收），距离唯一决定肘的屈曲角（余弦定理），
+ * 于是任意光标位置都映射成一个合法姿势 —— 不会因为盒子太紧而「跟不动」，
+ * 也不会因为太松而把折叠的胳膊拽成反关节。 */
+const _caDir = new THREE.Vector3();
+const _caR = new THREE.Vector3();
+const _caB = new THREE.Vector3();
+
+function clampSeatArm(targetWorld, shoulderWorld, restWorld, outwardSign, dMin, dMax) {
+  const v = _caDir.copy(targetWorld).sub(shoulderWorld);
+  const d = v.length();
+  if (d < 1e-5) return null;
+  v.divideScalar(d);
+
+  const f = v.dot(BFH.fwd);
+  const u = -v.dot(BFH.up);              // 沿「手自然垂下」方向的分量
+  const o = v.dot(BFH.out) * outwardSign;
+
+  const flex = THREE.MathUtils.clamp(Math.atan2(f, u), -SHOULDER_EXT, SHOULDER_FLEX);
+  const abd = THREE.MathUtils.clamp(
+    Math.atan2(o, Math.max(1e-5, Math.hypot(f, u))), -SHOULDER_ADD, SHOULDER_ABD);
+  const cf = Math.cos(flex), sf = Math.sin(flex);
+  const ca = Math.cos(abd), sa = Math.sin(abd);
+
+  v.set(0, 0, 0)
+    .addScaledVector(BFH.fwd, sf * ca)
+    .addScaledVector(BFH.up, -cf * ca)
+    .addScaledVector(BFH.out, sa * outwardSign)
+    .normalize();
+
+  _caR.copy(shoulderWorld).addScaledVector(v, THREE.MathUtils.clamp(d, dMin, dMax));
+
+  /* 手不许跑到身体背面：躺姿里「背面」就是床里，坐姿里就是背后 —— 都会穿模，
+   * 观感也不对（跟随应该是「往前伸手」，不是「背手」）。
+   * 与站姿的 SHOULDER_BACK 同口径：肩后再多给 SEAT_BACK_MAX。 */
+  _caB.copy(_caR).sub(shoulderWorld);
+  const back = _caB.dot(BFH.fwd);
+  if (back < SEAT_FWD_MIN) {
+    _caR.addScaledVector(BFH.fwd, SEAT_FWD_MIN - back);
+    _caB.copy(_caR).sub(shoulderWorld);
+    const dd = _caB.length();
+    if (dd > 1e-5) {
+      _caR.copy(shoulderWorld).addScaledVector(_caB.divideScalar(dd), THREE.MathUtils.clamp(dd, dMin, dMax));
+    }
+  }
+  // 手不能按到桌面/床面以下
+  if (restWorld) {
+    const floorY = restWorld.y - SEAT_HAND_SINK;
+    if (_caR.y < floorY) _caR.y = floorY;
+  }
+  return _caR;
+}
 /* 光标世界点 → 目标点（局部夹前向 + 微抬） */
 function computeTarget(pointerWorld, vrm, out) {
   const scene = vrm.scene;
@@ -184,10 +343,10 @@ function aimBone(node, child, targetPos, weight) {
 /* 两骨解析 IK（肩 → 肘 → 手）
  * free=true 时跳过「可及盒」夹取（前向距离 / 横向 ±SIDE_LIMIT / 不过身体中线），
  * 只保留臂长约束 —— 藏身抓边要求手必须精确落在边线上，不能被盒子拽走。 */
-export function solveArm(side, targetWorld, weight, vrm, norm, free) {
-  const up = norm.get(side + 'UpperArm');
-  const lo = norm.get(side + 'LowerArm');
-  const hand = norm.get(side + 'Hand');
+export function solveArm(side, targetWorld, weight, vrm, nodes, free, seated, restBone) {
+  const up = nodes.get(side + 'UpperArm');
+  const lo = nodes.get(side + 'LowerArm');
+  const hand = nodes.get(side + 'Hand');
   if (!up || !lo || !hand) return false;
 
   up.updateWorldMatrix(true, true);
@@ -202,11 +361,13 @@ export function solveArm(side, targetWorld, weight, vrm, norm, free) {
   const l2 = E.distanceTo(H);
   if (l1 < 1e-4 || l2 < 1e-4) return false;
 
+  const bf = updateBodyFrame(nodes, scene);
+
   /* 外侧方向：肩相对身体中轴（胸/脊柱）的横向偏移方向。
    * 不写死 side，VRM0/VRM1 左右镜像不同，写死会把肘点算进身体里。 */
   const shLocal = _shL.copy(S);
   scene.worldToLocal(shLocal);
-  const ref = norm.get('chest') || norm.get('spine') || norm.get('hips');
+  const ref = nodes.get('chest') || nodes.get('spine') || nodes.get('hips');
   let bodyX = 0;
   if (ref) {
     ref.getWorldPosition(_bodyL);
@@ -215,23 +376,27 @@ export function solveArm(side, targetWorld, weight, vrm, norm, free) {
   }
   const outwardSign = Math.sign(shLocal.x - bodyX) || (side === 'left' ? 1 : -1);
 
-  const target = free ? targetWorld : clampToReachable(targetWorld, scene, shLocal, bodyX, outwardSign);
+  let target;
+  const reach = l1 + l2;
+  const dMax = reach * (1 - REACH_MARGIN);
+  const dMin = Math.abs(l1 - l2) * 1.02 + 1e-3;
+
+  if (free) target = targetWorld;
+  else if (seated) target = clampSeatArm(targetWorld, S, (restBone && restBone.ok) ? restBone.pos : null,
+    outwardSign, dMin, dMax) || targetWorld;
+  else target = clampToReachable(targetWorld, scene, shLocal, bodyX, outwardSign);
 
   const dir = _dir.copy(target).sub(S);
   let d0 = dir.length();
   if (d0 < 1e-4) return false;
   dir.divideScalar(d0);
 
-  // 夹到可达范围：上下限都留余量，肘部不会打直锁死，也不会把手臂压进躯干
-  const reach = l1 + l2;
-  const dMax = reach * (1 - REACH_MARGIN);
-  const dMin = Math.abs(l1 - l2) * 1.02 + 1e-3;
-
   let aimPoint = _aim.copy(S).addScaledVector(dir, Math.min(dMax, Math.max(dMin, d0)));
 
   /* 二次夹取：目标超出臂长时会沿原方向继续前伸到 dMax，
-   * 这一步可能越过身体中线、扎进躯干 —— 所以对「延伸后的可达点」再夹一次。 */
-  aimPoint.copy(clampToReachable(aimPoint, scene, shLocal, bodyX, outwardSign));
+   * 这一步可能越过身体中线、扎进躯干 —— 所以对「延伸后的可达点」再夹一次。
+   * 坐/躺姿已经用身体坐标夹过了，这里再来一次世界盒会把躺姿的手拽到身体上方。 */
+  if (!free && !seated) aimPoint.copy(clampToReachable(aimPoint, scene, shLocal, bodyX, outwardSign));
   if (free) aimPoint.copy(S).addScaledVector(dir, Math.min(dMax, Math.max(dMin, d0)));
 
   let aimDir = _dir.copy(aimPoint).sub(S);
@@ -254,9 +419,9 @@ export function solveArm(side, targetWorld, weight, vrm, norm, free) {
 
   /* 极向量：外 + 后 + 下（对照 Mate-Engine 的 GetElbowHint），
    * 去掉沿目标方向的分量后就是肘点绕目标轴的偏移方向。 */
-  const outW = _outW.set(outwardSign, 0, 0).transformDirection(scene.matrixWorld);
-  const fwdW = _fwdW.set(0, 0, 1).transformDirection(scene.matrixWorld);
-  const upW = _upW.set(0, 1, 0).transformDirection(scene.matrixWorld);
+  const outW = bf.ok ? _outW.copy(bf.out).multiplyScalar(1) : _outW.set(outwardSign, 0, 0).transformDirection(scene.matrixWorld);
+  const fwdW = bf.ok ? _fwdW.copy(bf.fwd) : _fwdW.set(0, 0, 1).transformDirection(scene.matrixWorld);
+  const upW = bf.ok ? _upW.copy(bf.up) : _upW.set(0, 1, 0).transformDirection(scene.matrixWorld);
 
   const poleOf = (sign, out) => {
     out.copy(outW).multiplyScalar(POLE_OUT * sign)
@@ -283,10 +448,35 @@ export function solveArm(side, targetWorld, weight, vrm, norm, free) {
     scene.worldToLocal(_elbL);
     const outAlt = (_elbL.x - bodyX) * outwardSign;
     if (outAlt > outMain) elbow = alt;
+
+    /* 肘也别落到身体背面去（躺姿里就是扎进床）：主解把肘放到胸平面之后、
+     * 另一支明显更靠前时，改用另一支。位置误差不变，只是换了臂平面。 */
+    const fwdMain = _elbF.copy(elbow).sub(S).dot(bf.fwd);
+    const fwdAlt = _elbF.copy(alt).sub(S).dot(bf.fwd);
+    if (fwdMain < -0.05 && fwdAlt > fwdMain + 0.02) elbow = alt;
   }
 
   aimBone(up, lo, elbow, weight);
+
+  /* 大臂的轴向自转压回静息：这一步绕「肩→肘」轴转，肩膀和肘不动，手会被甩开，
+   * 所以夹完必须再解一次前臂把手拉回目标。顺序反了（先夹后 aim）等于白夹 ——
+   * aim 的最小旋转本身就在「新骨向」上带出滚转，滚回去看着就是「肩拧了」。 */
+  if (restBone && restBone.upW) {
+    clampWorldTwist(up, lo, restBone.upW, seated ? UPPERARM_TWIST_SEAT : UPPERARM_TWIST);
+  }
   aimBone(lo, hand, aimPoint, weight);
+
+  /* 去掉多余的自转：大臂一转，前臂和手掌会跟着整条滚过去（躺姿里最明显，
+   * 看着像胳膊被拧成麻花）。绕骨轴转不改变手的位置，只把滚转压回静息。
+   * 基准用「该手在静息时采到的世界朝向」，不能用上一帧的姿势 —— 那样会一帧放 10°、
+   * 越转越多。 */
+  if (restBone) {
+    clampWorldTwist(lo, hand, restBone.loW || null, seated ? ARM_TWIST_SEAT : ARM_TWIST);
+    const finger = nodes.get(side + 'MiddleProximal')
+      || nodes.get(side + 'IndexProximal')
+      || nodes.get(side + 'MiddleIntermediate');
+    if (finger) clampWorldTwist(hand, finger, restBone.handW || null, seated ? WRIST_TWIST_SEAT : WRIST_TWIST);
+  }
   return true;
 }
 
@@ -366,6 +556,12 @@ export function createHandFollow() {
   let grip = null;
   let gripVrm = null;
   const gripOn = { left: false, right: false };
+  /* 扭转基准：手没被 IK 碰过时的前臂/手掌本地角。只在权重≈0 时刷新，
+   * 否则基准会跟着被自己改过的姿势跑。 */
+  const restBone = {
+    left: { upW: new THREE.Quaternion(), loW: new THREE.Quaternion(), handW: new THREE.Quaternion(), pos: new THREE.Vector3(), ok: false },
+    right: { upW: new THREE.Quaternion(), loW: new THREE.Quaternion(), handW: new THREE.Quaternion(), pos: new THREE.Vector3(), ok: false }
+  };
   const anchorWorld = (side) => (anchor[side].ok
     ? _anchorW.copy(anchor[side].v).applyMatrix4(vrmRef.scene.matrixWorld)
     : null);
@@ -377,15 +573,21 @@ export function createHandFollow() {
     hasTarget = false;
     anchor.left.ok = false;
     anchor.right.ok = false;
+    restBone.left.ok = false;
+    restBone.right.ok = false;
     grip = null;
     gripVrm = null;
     gripOn.left = false;
     gripOn.right = false;
   }
 
-  /* ctx: { enabled, vrm, norm, camera, pointer:{x,y,inside}, pointerWorld, blocked } */
+  /* ctx: { enabled, vrm, nodes, camera, pointer:{x,y,inside}, pointerWorld, blocked } */
   function apply(dt, ctx) {
-    const { enabled, vrm, norm, camera, pointer, pointerWorld, blocked } = ctx;
+    const { enabled, vrm, nodes, camera, pointer, pointerWorld, blocked, lying } = ctx;
+    /* 坐姿与站姿同一套跟法：位置盒 + computeTarget + 站立扭转限位。
+     * 只有「坐久了躺下」才走身体坐标那套（lying 由 pet.js 传 seat.lying），
+     * 因为躺姿里模型局部 +Z 已经不是「前」了，位置盒会把手拽到身体上方。 */
+    const seated = !!ctx.seated && !!lying;
     if (!vrm || !vrm.humanoid) { reset(); return; }
     vrmRef = vrm;
 
@@ -394,8 +596,8 @@ export function createHandFollow() {
     if (!live) {
       engaged = null;
     } else {
-      const lh = norm.get('leftHand');
-      const rh = norm.get('rightHand');
+      const lh = nodes.get('leftHand');
+      const rh = nodes.get('rightHand');
       if (lh) measureHand(lh, camera, pointer, PM.left, anchorWorld('left')); else PM.left.w = 0;
       if (rh) measureHand(rh, camera, pointer, PM.right, anchorWorld('right')); else PM.right.w = 0;
 
@@ -453,17 +655,35 @@ export function createHandFollow() {
 
     /* 4) 目标点低通：光标 30Hz 一跳，跟太快就是「甩」，这里压到慢半拍 */
     if (pointer && pointer.inside && pointerWorld) {
-      computeTarget(pointerWorld, vrm, _v1);
+      if (seated) {
+        /* 坐/躺姿：不做世界盒夹取（那会把躺姿的手拽到身体上方），
+         * 只沿身体「上」轻抬一点，真正的范围由 solveArm 里的坐姿夹取负责。 */
+        _v1.copy(pointerWorld).addScaledVector(BFH.up, UP_OFFSET);
+      } else {
+        computeTarget(pointerWorld, vrm, _v1);
+      }
       if (!hasTarget) { target.copy(_v1); hasTarget = true; }
       else target.lerp(_v1, 1 - Math.exp(-dt * FOLLOW_SPEED));
     }
     if (!hasTarget) return;
 
-    solveArm(side, target, weight, vrm, norm);
+    /* 扭转基准：这只手还没被碰过时才刷新 */
+    const loNode = nodes.get(side + 'LowerArm');
+    const handNode0 = nodes.get(side + 'Hand');
+    if (loNode && handNode0 && (w[side] <= 0.01 || !restBone[side].ok)) {
+      const upNode = nodes.get(side + 'UpperArm');
+      if (upNode) restBone[side].upW.copy(upNode.getWorldQuaternion(_tqA));
+      restBone[side].loW.copy(loNode.getWorldQuaternion(_tqA));
+      restBone[side].handW.copy(handNode0.getWorldQuaternion(_tqA));
+      handNode0.getWorldPosition(restBone[side].pos);
+      restBone[side].ok = true;
+    }
+
+    solveArm(side, target, weight, vrm, nodes, false, seated, restBone[side].ok ? restBone[side] : null);
 
     /* 5) 记下这只手现在的世界位置（转成模型局部，模型走动也不失效） */
     if (engaged) {
-      const handNode = norm.get(engaged + 'Hand');
+      const handNode = nodes.get(engaged + 'Hand');
       if (handNode) {
         vrm.scene.worldToLocal(handNode.getWorldPosition(anchor[engaged].v));
         anchor[engaged].ok = true;

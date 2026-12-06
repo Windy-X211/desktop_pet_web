@@ -83,6 +83,7 @@ const DEFAULT_SETTINGS = {
   alwaysOnTop: config.alwaysOnTop !== false,
   followMouse: true,
   handFollow: true,
+  footFollow: true,
   walk: true,
   model: config.model,
   modelDir: config.modelDir || '',
@@ -91,7 +92,11 @@ const DEFAULT_SETTINGS = {
   mplDir: config.mplDir || '',      // 空 = 用 <用户数据根>/mpl
   windowSit: true,
   edgeHang: true,
-  lieWhileSit: false
+  lieWhileSit: false,
+  seatLiftPx: 0,
+  lieLiftPx: 0,
+  peekDepth: 0,
+  peekEdges: true
 };
 function readSettings() {
   try { return Object.assign({}, DEFAULT_SETTINGS, JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8'))); }
@@ -837,6 +842,14 @@ ipcMain.handle('window-bounds', () => {
   const area = screen.getDisplayMatching(b).workArea;
   return { bounds: b, workArea: area };
 });
+/* 弹出菜单用：拿「当前」窗口矩形（带位置缓存，走动时不会拿到旧值）+ 所在屏幕工作区。
+ * 窗口被走到屏幕边上时会有半截露在屏幕外，渲染进程要靠这两个矩形把菜单夹在真正看得见的地方。 */
+ipcMain.handle('ui-bounds', () => {
+  if (!win || win.isDestroyed()) return null;
+  const b = curBounds();
+  const area = screen.getDisplayMatching(b).workArea;
+  return { win: b, area };
+});
 
 /* ---------------- 窗口矩形扫描（坐窗口用） ----------------
  * Electron 没有 EnumWindows，用一个常驻子进程只读枚举顶层窗口矩形、JSON-lines 打回来。
@@ -1316,21 +1329,42 @@ async function handle(cmd) {
       const args = ['tools/nl2mpl.mjs', '--submit', tmp];
       if (!cmd.dry) args.push('--play');
       if (cmd.out !== undefined) { /* 保留字段，暂未使用 */ }
+      /* 不再等整段动画播完才回包（那样 4s 的动画就得静默 5s+，客户端会当成断连）。
+       * 策略：给子进程 GRACE 毫秒的「早失败窗口」——校验不过会在这段里退出，错误照旧能报；
+       * 过了窗口就认为已开始播放，立刻回包，剩下的播放进度只进日志。 */
+      const GRACE = 2500;
       return await new Promise((res) => {
         const p = spawn(process.execPath, args, {
           cwd: root,
           env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
         });
         let out = '';
+        let replied = false;
+        const reply = (ok, result, error) => {
+          if (replied) return;
+          replied = true;
+          res(wrap(ok, result, error));
+        };
         p.stdout.on('data', (d) => (out += d));
         p.stderr.on('data', (d) => (out += d));
         p.on('close', (code) => {
           if (!saveTo) { try { fs.unlinkSync(tmp); } catch {} }
-          log('[mpl] ' + out.trim().split('\n').pop());
-          res(wrap(code === 0, { ok: code === 0, code, file: saveTo || null, log: out.trim() },
-            code === 0 ? undefined : out.trim().slice(-800)));
+          const last = out.trim().split('\n').pop() || '';
+          if (!replied) {
+            log('[mpl] ' + last);
+            reply(code === 0, { ok: code === 0, code, file: saveTo || null, log: out.trim() },
+              code === 0 ? undefined : out.trim().slice(-800));
+          } else {
+            log('[mpl] 后台播放结束 code=' + code + ' ' + last);
+            if (code !== 0) log('[mpl] 后台播放失败: ' + out.trim().slice(-800));
+          }
         });
-        p.on('error', (e) => res(wrap(false, null, '启动 node 失败: ' + e.message)));
+        p.on('error', (e) => reply(false, null, '启动 node 失败: ' + e.message));
+        setTimeout(() => reply(true, {
+          ok: true, playing: true, async: true, pid: p.pid,
+          file: saveTo || null,
+          note: '已开始播放，不等播完；结果见 pet.log 的 [mpl] 行',
+        }), GRACE);
       });
     }
     case 'hover.state':
