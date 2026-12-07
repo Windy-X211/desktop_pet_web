@@ -1018,6 +1018,8 @@ let spineShift = 0;
 
 /* 调试：按帧记录动作层角度，定位姿态瞬跳（桥命令 trace.start / trace.get） */
 let traceBuf = null;
+/* 临时代码：藏身过程逐帧记录模型骨骼在屏幕中的真实绝对位置，用于还原观感现象 */
+let peekTrace = [];
 /* ============================ 坐窗口 / 任务栏 / 屏幕边缘挂 ============================
  * 对照 Mate-Engine AvatarWindowHandler.cs 的真实参数：
  *   探测半径 24px、必须按住 ≥1s 才允许吸附、坐姿随机轮换、脱开冷却 0.3s、
@@ -1521,7 +1523,6 @@ function peekArea() {
   const s = window.screen || {};
   return { x: 0, y: 0, width: s.availWidth || window.innerWidth, height: s.availHeight || window.innerHeight };
 }
-
 function findPeekAnchor() {
   const b = peekBounds(), area = peekArea(), hip = boneScreen('hips');
   if (!b || !area || !hip) return null;
@@ -1719,31 +1720,8 @@ function applyPeekPosition(ms) {
   const ty = peek.cmdY != null ? peek.cmdY : b.y;
   const ppm = pxPerMeterNow() || 260;
   let anchorPx;
-  if (peek.screen) {
-    // 与窗口边同一套阶段锚点：in 髋退边外，其余按头内缩；屏边只是不挂 SetWindowRgn 裁剪
-    if (peek.stage === 'in') {
-      const hp = boneScreen('hips');
-      if (!hp) return;
-      anchorPx = hp.x - inward * 0.34 * ppm;
-    } else {
-      const hd = boneScreen('head');
-      if (!hd) return;
-      anchorPx = hd.x - inward * peekInsetM() * ppm;
-    }
-    const tx = Math.round(peek.anchorX - anchorPx);
-    if (peek.edgeLocal == null) {
-      // 等价裁剪反推的局部列：边线在窗口内的 x；屏边无裁剪 res，用当前 bounds.x 算
-      peek.edgeLocal = Math.round(peek.anchorX - b.x);
-      peek.cutOk = true;                         // 屏幕自己裁，不需要 SetWindowRgn
-      peek.lockAt = performance.now() + 60;   // 与窗口边同档：裁剪/定位就位后短等 60ms 即开始横移
-    }
-    peek.cmdX = tx;
-    peek.cmdY = Math.round(ty);
-    try { window.pet.seatMove(tx, Math.round(ty), ms == null ? 320 : ms); } catch (_) {}
-    return;
-  }
   if (peek.stage === 'in') {
-    // 窗口边缘：先把人整个停在边线外侧（髋在边外 34cm），
+    // 先把人整个停在边线外侧（髋在边外 34cm），
     // 之后由 peekWorldShift 在世界坐标里把人「推」进去 —— 裁剪在她开始往里挪之前就上好
     const hp = boneScreen('hips');
     if (!hp) return;
@@ -1754,6 +1732,14 @@ function applyPeekPosition(ms) {
     anchorPx = hd.x - inward * peekInsetM() * ppm;   // 头心落在边线内侧
   }
   const tx = Math.round(peek.anchorX - anchorPx);
+  const _gx = peek.stage === 'in' ? (boneScreen('hips') || {}).x : (boneScreen('head') || {}).x;
+  const _distM = peek.stage === 'in' ? 0.34 : peekInsetM();
+  if (performance.now() - (peek.posDbgAt || 0) > 300) {
+    peek.posDbgAt = performance.now();
+    console.log('[peek] pos stage=' + peek.stage + ' screen=' + peek.screen + ' anchorX=' + Math.round(peek.anchorX) + ' b.x=' + Math.round(b.x) + ' gx=' + Math.round(_gx || 0) + ' boneAbs=' + Math.round(b.x + (_gx || 0)) + ' tx=' + tx + ' inward=' + inward + ' dist=' + _distM.toFixed(2) + ' wantAbs=' + Math.round(peek.anchorX - inward * _distM * ppm));
+  }
+  // 屏边对齐窗边：in 阶段不提前置 edgeLocal/cutOk，模型不在窗内横移出屏，
+  // 退出只靠窗口摆位 + 显示器真裁切；放行标记推迟到 grip 定位时再置（见 updatePeek）。
   peek.cmdX = tx;
   peek.cmdY = Math.round(ty);
   try { window.pet.seatMove(tx, Math.round(ty), ms == null ? 320 : ms); } catch (_) {}
@@ -1812,14 +1798,38 @@ function peekWorldShift() {
   const insetM = peekHeadInsetM();
   const want = peek.edgeLocal + peekInward() * insetM * ppm;
   const errM = (want - hd.x) / ppm;
-  const dbgNow = performance.now();
-  if (dbgNow - (peek.dbgAt || 0) > 800) { peek.dbgAt = dbgNow; console.log('[peek] shift stage=' + peek.stage + ' positioned=' + peek.positioned + ' depth=' + (Number(settings.peekDepth) || 0).toFixed(2) + ' inset=' + insetM.toFixed(3) + ' edgeLocal=' + peek.edgeLocal + ' want=' + Math.round(want) + ' hd=' + Math.round(hd.x) + ' shift=' + (peek.shift || 0).toFixed(3) + ' cutOk=' + peek.cutOk); }
-  // 限速：一次最多走 5mm（≈0.3 m/s），否则 0.2 米的位移两帧就冲完了，看着像瞬移
-  // 屏幕边没有窗口可挪，全靠她自己在窗内走到屏外，'in' 只有 560ms，
-  // 所以这条路径限速放宽到 20mm/帧（≈1.2 m/s），才来得及整个躲进去。
-  const cap = peek.screen ? 0.02 : 0.005;
+  const cap = 0.005;   // 屏边/窗边统一限速：5mm/帧（≈0.3 m/s），以窗边为标准
   const step = Math.max(-cap, Math.min(cap, errM * 0.32));
+  const dbgNow = performance.now();
+  if (dbgNow - (peek.dbgAt || 0) > 120) { peek.dbgAt = dbgNow; console.log('[peek] shift stage=' + peek.stage + ' positioned=' + peek.positioned + ' inset=' + insetM.toFixed(3) + ' edgeLocal=' + peek.edgeLocal + ' want=' + Math.round(want) + ' hd=' + Math.round(hd.x) + ' errM=' + errM.toFixed(3) + ' step=' + step.toFixed(3) + ' cap=' + cap.toFixed(3) + ' shift=' + (peek.shift || 0).toFixed(3) + ' cutOk=' + peek.cutOk); }
+  // 限速：一次最多走 5mm（≈0.3 m/s），否则 0.2 米的位移两帧就冲完了，看着像瞬移
   peek.shift = Math.max(-0.75, Math.min(0.75, (peek.shift || 0) + step));
+}
+
+/* 临时代码：逐帧采样模型骨骼的屏幕绝对坐标（窗 bounds + 骨局部坐标） */
+const PEEK_TRACE_BONES = ['head', 'hips', 'leftHand', 'rightHand', 'leftFoot', 'rightFoot'];
+function samplePeekTrace() {
+  const b = peekBounds();
+  if (!b) return;
+  if (peekTrace.length && peekTrace[peekTrace.length - 1].stage !== peek.stage) dumpPeekTrace('stage->' + peek.stage);
+  const rec = { t: Math.round(performance.now()), stage: peek.stage, shift: +(peek.shift || 0).toFixed(3), cmdX: peek.cmdX, bx: Math.round(b.x), by: Math.round(b.y), p: {} };
+  for (const k of PEEK_TRACE_BONES) {
+    const p = boneScreen(k);
+    rec.p[k] = p ? [Math.round(b.x + p.x), Math.round(b.y + p.y)] : null;
+  }
+  peekTrace.push(rec);
+  if (peekTrace.length > 1500) peekTrace.shift();
+}
+function dumpPeekTrace(reason) {
+  if (!peekTrace.length) return;
+  console.log('[peek] trace-dump n=' + peekTrace.length + ' reason=' + reason);
+  for (const r of peekTrace) {
+    const f = (v) => v ? v[0] + ',' + v[1] : '-';
+    console.log('[peek] tr ' + r.t + ' ' + r.stage + ' shift=' + r.shift + ' cmdX=' + r.cmdX + ' b=' + r.bx + ',' + r.by +
+      ' H=' + f(r.p.head) + ' P=' + f(r.p.hips) + ' LH=' + f(r.p.leftHand) + ' RH=' + f(r.p.rightHand) +
+      ' LF=' + f(r.p.leftFoot) + ' RF=' + f(r.p.rightFoot));
+  }
+  peekTrace = [];
 }
 
 /* ---- 抓边的手：直接把两只手 IK 到边线上 ----
@@ -1842,6 +1852,12 @@ function peekInward() {
   return (peek.screen === false ? peek.side : -peek.side);
 }
 
+/* 靠边抓手：窗边按靠边侧选；屏边交叉对标 —— 右屏边对标左窗边用左手，左屏边对标右窗边用右手 */
+function peekNearHand() {
+  if (peek.screen) return peek.side < 0 ? 'right' : 'left';
+  return peek.side < 0 ? 'left' : 'right';
+}
+
 /* 头心离边线的距离（米）。不用「半身宽」换算：这个模型两肩骨离得很近，
  * 按肩宽算出来的内缩量只有 10 来像素，半张脸还在屏外。改成固定米数更好控。
  * 屏幕边缘要小得多：那边是真裁切，「藏没藏住」全靠这个数 ——
@@ -1849,13 +1865,7 @@ function peekInward() {
  * 压到 0.06 米才是「肩压在边线上、胸以下全在屏外」，只露一颗头和两只手。 */
 function peekInsetM() {
   const depth = Number(settings.peekDepth) || 0;   // 正数=藏更靠外、露出更少
-  let base;
-  if (peek.screen) {
-    // 屏幕边藏身：头心离边线多远（米）。太小就只剩半颗脑袋挂在屏幕边上，看着「太靠外」
-    base = peek.stage === 'out' ? 0.27 : 0.16;
-  } else {
-    base = peek.stage === 'out' ? 0.26 : 0.15;
-  }
+  const base = peek.stage === 'out' ? 0.26 : 0.15;  // 屏边/窗边统一内缩基准
   return Math.max(0.04, base - depth);
 }
 
@@ -1910,7 +1920,7 @@ function peekArms(w) {
   const upY = nw.y - 0.08;                            // 上手：下巴下方一点
   const fwd = camera.getWorldDirection(_pkC).normalize().multiplyScalar(-0.10);
   const tUp = new THREE.Vector3(x, upY, cw.z).add(fwd);
-  const near = peek.side < 0 ? 'left' : 'right';      // 靠边那只手抓边
+  const near = peekNearHand();                         // 靠边那只手抓边
   // 内侧对侧手不送边线：肩在身体另一侧，横过去会从躯干穿出，自然收在身前/身侧
   solveArm(near, tUp, w, vrm, NORM, true);
   orientPalm(near, w);
@@ -1959,7 +1969,7 @@ function peekPose() {
   const total = (10 + 38 * hw + 8 * ow) * -inward;
   const roll = (k) => total * k;
   const g = peek.gripW;
-  const near = peek.side < 0 ? 'left' : 'right';
+  const near = peekNearHand();
   const far = near === 'left' ? 'right' : 'left';
   // 腿：髋倾斜会让一侧脚高、一侧脚低（±1cm），
   //   ① 腿根绕 Z 反向抵消髋倾斜 → 腿保持竖直、脚掌水平，不会随着歪身翘起来
@@ -1996,6 +2006,7 @@ function peekStart(anchor) {
   if (Date.now() < peek.cooldownUntil) return false;
   if (seat.mode) seatStand('peek');   // 清掉残留坐姿/靠位，避免藏身后被 interrupt 判定打断
   peek.on = true;
+  peekTrace = [];
   peek.stage = 'in';                        // 先缩进去
   peek.side = anchor.side;
   peek.anchorX = anchor.anchorX;
@@ -2049,11 +2060,9 @@ function peekStart(anchor) {
     const b0 = peekBounds();
     if (r0 && b0) peek.relY = Math.round(b0.y - r0.y);
   }
-  // 第一步：整体退到边线外。屏边没有裁剪兜底，必须瞬时落位（ms=0），不能走 420ms 缓动，
-  // 否则姿态先摆好、身体还在原地慢慢滑出去；窗口边有裁剪遮罩，保留缓动由裁剪即时藏住。
-  applyPeekPosition(anchor.screen ? 0 : 420);
-  // 窗口落稳（缓动 420ms）立刻裁上，赶在她开始往里挪之前。
-  // 屏边是屏幕自裁、不需要 SetWindowRgn 回执，applyPeekPosition 已把 cutOk 置真，这里不能再覆盖。
+  // 第一步：整体退到边线外。屏边没有裁剪兜底，瞬时落位(ms=0)；窗口边 420ms 缓动由裁剪即时藏住
+  applyPeekPosition(420);
+  // 窗口落稳立刻裁上；屏边是显示器真裁切、不需要回执，不在此覆盖 cutOk
   peek.shapeOn = false;
   if (!anchor.screen) peek.cutOk = false;
   peek.shapeDirty = true;
@@ -2094,6 +2103,7 @@ function peekStop(reason) {
   peek.nearFrom = 0;
   peek.cooldownUntil = Date.now() + 1200;
   turnTo(0, 0.5);   // 出来就转回正面
+  dumpPeekTrace(reason);
 }
 
 async function peekToggle(side) {
@@ -2160,6 +2170,7 @@ function updatePeek(dt, now) {
       peekStop('interrupt'); return;
     }
     syncPeekToTarget();
+    samplePeekTrace();
 
     // 裁剪只在「姿态/窗口位置稳下来」之后量：阶段变了 / 我们自己被伺服挪过 / 目标改了尺寸。
     // 纯跟随（左右上下一起平移）不重算 —— 相对位置没变，重算只会越算越偏。
@@ -2216,7 +2227,17 @@ function updatePeek(dt, now) {
     if (peek.stage === 'grip' && peek.posAt && now >= peek.posAt) {
       peek.posAt = 0;
       peek.positioned = true;
-      if (!peek.screen) peek.lockAt = now + 60;   // 裁剪已就位，手一伸出去就可以开始往里挪
+      if (!peek.screen) {
+        peek.lockAt = now + 60;   // 裁剪已就位，手一伸出去就可以开始往里挪
+      } else {
+        // 屏边无裁剪回执：grip 定位时再自己算局部列并放行，与窗边同一时机
+        const bb = peekBounds();
+        if (bb) {
+          peek.edgeLocal = Math.round(peek.anchorX - bb.x);
+          peek.cutOk = true;
+          peek.lockAt = now + 60;
+        }
+      }
     }
 
     if (now >= peek.stageAt) {
