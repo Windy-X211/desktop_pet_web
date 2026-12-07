@@ -476,7 +476,11 @@ function createWindow() {
     log('[renderer]', message, source ? '(' + path.basename(source) + ':' + line + ')' : '');
   });
   win.webContents.on('render-process-gone', (_e, d) => log('[renderer gone]', d.reason));
-  win.on('closed', () => { win = null; });
+  win.on('closed', () => {
+    if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null; }
+    pendingCapture = null;
+    win = null;
+  });
 
   startHoverPoll();
 }
@@ -675,16 +679,40 @@ let lastCapture = null;
 let simPoint = null;   // {x, y, until} 调试用：短时间假装光标在窗口内的某个点
 
 let lastSwitchAt = 0;
-function setCapture(capture) {
-  if (!win || win.isDestroyed()) return;
-  if (capture === lastCapture) return;
-  // 最小驻留 150ms：命中判定在模型边缘抖动时，避免窗口反复改鼠标穿透状态（会连带重绘抖动）
-  const now = Date.now();
-  if (now - lastSwitchAt < 150) return;
-  lastSwitchAt = now;
+let pendingCapture = null;     // 驻留期内被挡下的请求，冷却一结束补发（丢一次就永久失步）
+let pendingTimer = null;
+
+function applyCapture(capture) {
+  lastSwitchAt = Date.now();
   lastCapture = capture;
   win.setIgnoreMouseEvents(!capture);
   log('[capture] ' + (capture ? 'CLICKABLE' : 'pass-through'));
+}
+
+function setCapture(capture) {
+  if (!win || win.isDestroyed()) return;
+  capture = !!capture;
+  // 收到与当前一致的状态 = 撤销尚未补发的那次请求
+  if (capture === lastCapture) { pendingCapture = null; return; }
+  // 最小驻留 150ms：命中判定在模型边缘抖动时，避免窗口反复改鼠标穿透状态（会连带重绘抖动）。
+  // 注意不能直接 return 丢掉请求：渲染端只会在状态变化时发一次，丢了就再也没人补发，
+  // 窗口会一直停在旧状态（典型表现：鼠标停在模型上却一直穿透）。
+  const now = Date.now();
+  const wait = 150 - (now - lastSwitchAt);
+  if (wait > 0) {
+    pendingCapture = capture;
+    if (!pendingTimer) {
+      pendingTimer = setTimeout(() => {
+        pendingTimer = null;
+        const want = pendingCapture;
+        pendingCapture = null;
+        if (want != null && want !== lastCapture && win && !win.isDestroyed()) applyCapture(want);
+      }, wait);
+    }
+    return;
+  }
+  pendingCapture = null;
+  applyCapture(capture);
 }
 
 let lastPoll = null;
@@ -696,7 +724,9 @@ function startHoverPoll() {
   hoverTimer = setInterval(() => {
     if (!win || win.isDestroyed()) return;
     let p, b;
-    try { p = screen.getCursorScreenPoint(); b = win.getBounds(); } catch (_) { return; }
+    // 必须用 curBounds()：刚 setPosition 过的 250ms 内 getBounds() 还是旧值，
+    // 拿旧窗口位置去换算光标局部坐标，命中探测会读到错的像素（模型上判成空白 → 穿透）
+    try { p = screen.getCursorScreenPoint(); b = curBounds(); } catch (_) { return; }
     if (simPoint && Date.now() < simPoint.until) {
       win.webContents.send('hover-point', { x: simPoint.x, y: simPoint.y, inside: true });
       return;
@@ -715,6 +745,9 @@ ipcMain.on('hover-hit', (_e, capture) => setCapture(!!capture));
 
 ipcMain.on('set-ignore-mouse', (_e, ignore) => {
   if (!win) return;
+  // 强制通道（开面板/菜单）：撤掉待补发的请求，直接落到指定状态
+  pendingCapture = null;
+  if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null; }
   lastCapture = !ignore;
   win.setIgnoreMouseEvents(!!ignore);
 });
@@ -1188,7 +1221,7 @@ function curBounds() {
 function applyRegion(rects) {
   const exe = ensureRgnExe();
   if (!exe) { log('[shape] rgn.exe 不可用'); return; }
-  const b = win.getBounds();
+  const b = curBounds();   // 刚 setPosition 过的窗口 getBounds 还是旧值，整窗判定和缩放都会算错
   let sf = 1;
   try { sf = screen.getDisplayMatching(b).scaleFactor || 1; } catch (_) {}
   const full = rects.length === 1 && rects[0].x <= 0 && rects[0].y <= 0 &&
@@ -1206,10 +1239,10 @@ function applyRegion(rects) {
   // 串行化：一次只飞一个，期间来的只留最后一次
   if (rgnBusy) { rgnPending = args; return; }
   rgnBusy = true;
-  runRgn(exe, args);
+  runRgn(exe, args, 1);
 }
 
-function runRgn(exe, args) {
+function runRgn(exe, args, retryLeft) {
   let out = '';
   let p;
   try {
@@ -1224,7 +1257,17 @@ function runRgn(exe, args) {
   p.stdout.on('data', (d) => { out += d; });
   p.stderr.on('data', (d) => { out += d; });
   const done = (why) => {
-    if (why) log('[shape] 失败 ' + why + ' ' + out.trim());
+    if (why) {
+      log('[shape] 失败 ' + why + ' ' + out.trim());
+      // 失败 = 裁剪没落地：复位失败时人看得见却点不着（鼠标穿透整个露出的身体），必须补一次
+      if (retryLeft > 0) {
+        setTimeout(() => {
+          if (rgnBusy || !win || win.isDestroyed()) return;
+          rgnBusy = true;
+          runRgn(exe, args, retryLeft - 1);
+        }, 300);
+      }
+    }
     rgnBusy = false;
     if (rgnPending) { const nx = rgnPending; rgnPending = null; applyRegionArgs(exe, nx); }
   };
@@ -1237,7 +1280,7 @@ function runRgn(exe, args) {
 
 function applyRegionArgs(exe, args) {
   rgnBusy = true;
-  runRgn(exe, args);
+  runRgn(exe, args, 1);
 }
 
 function applyShapeNow() {

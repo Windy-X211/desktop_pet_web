@@ -2088,9 +2088,24 @@ function peekShapeClear() {
   peek.shapeKey = '';
   peek.shapeSize = '';
   peek.shapeDirty = false;
+  peek.cutOk = false;          // 裁剪已经没了，别再让跟随逻辑以为边上还压着
   if (!window.pet || typeof window.pet.shape !== 'function') return;
   if (window.pet.peekFollow) { try { window.pet.peekFollow({ off: true }); } catch (_) {} }
-  try { window.pet.shape(); } catch (_) {}
+  // 复位失败 = 窗口一直裁在「露出来的那一条」上，人看得见却整片点不着（鼠标穿透）。
+  // 主进程自己会补一次，这里兜底再来一次。
+  try {
+    const p = window.pet.shape();
+    if (p && typeof p.then === 'function') {
+      p.then((res) => {
+        if (res && res.ok) return;
+        setTimeout(() => {
+          if (peek.on) return;
+          try { window.pet.shape(); } catch (_) {}
+          console.log('[peek] shape reset retry');
+        }, 500);
+      }).catch(() => {});
+    }
+  } catch (_) {}
 }
 
 function peekStop(reason) {
@@ -3296,7 +3311,8 @@ function loop(now) {
   }
 
   // 命中探测：渲染前挂请求，渲染后读像素（此时帧缓冲还没被提交）
-  if (state.ready && !probeRequest && hoverPoint.inside && !panelOpen()) {
+  // 浮层开着也要探测：浮层以外的透明区要靠像素判定继续穿透
+  if (state.ready && !probeRequest && hoverPoint.inside) {
     probeRequest = { x: hoverPoint.x, y: hoverPoint.y };
   }
   renderer.render(scene, camera);
@@ -3337,13 +3353,28 @@ function loop(now) {
     // 露出来的头/手就点不着。这里用骨骼屏幕位置兜一层，几何判定不吃遮挡影响。
     const peekHit = peek.on ? peekHitAt(x, y) : false;
     const clickable = hit || peekHit;
-    document.body.style.cursor = clickable ? 'grab' : 'default';
-    const capture = clickable || panelOpen();
-    if (capture !== lastCaptureSent) {
-      lastCaptureSent = capture;
-      window.pet.reportHit(capture);
-    }
+    // 浮层按「点」判定，不按「开」判定：只有光标真的落在浮层元素上才接管鼠标，
+    // 浮层以外的透明区必须继续穿透（整窗接管会挡住底下所有窗口的点击）
+    const overlayHit = overlayHitAt(x, y);
+    document.body.style.cursor = overlayHit ? 'default' : (clickable ? 'grab' : 'default');
+    // pointerDown：按下期间不许松手，否则滑杆拖到边缘一出去就断
+    const capture = clickable || overlayHit || pointerDown;
+    // dirty = 浮层关掉 / 松手之后强制补发一次：这时两侧状态可能已经失步，
+    // 只靠「状态发生变化」永远补不回来
+    sendCapture(capture);
+  } else if (hoverPoint.inside) {
+    // 模型还没就绪（载入中）时没有像素可探，但浮层照样要能点
+    sendCapture(overlayHitAt(hoverPoint.x, hoverPoint.y) || pointerDown);
   }
+}
+
+/* 把穿透状态发给主进程；状态没变就不发（dirty 时强制补发一次） */
+function sendCapture(capture) {
+  ignoring = !capture;              // 调试输出用：窗口当前是否在忽略鼠标
+  if (capture === lastCaptureSent && !hoverPoint.dirty) return;
+  lastCaptureSent = capture;
+  hoverPoint.dirty = false;
+  window.pet.reportHit(capture);
 }
 
 /* ============================ 鼠标 ============================ */
@@ -3351,6 +3382,7 @@ let ignoring = true;
 let hovering = false;
 let dragging = false;
 let dragMoved = 0;
+let pointerDown = false;   // 鼠标按下期间恒接管：滑杆/拖拽不能因为光标出界被切穿透
 let lastScreen = null;
 let wheelScale = settings.scale;
 
@@ -3370,13 +3402,36 @@ window.pet.onHoverPoint((p) => {
   hoverPoint.y = p.y;
   hoverPoint.inside = !!p.inside;
   if (p.inside) updatePointerWorld(p.x, p.y);
-  if (panelOpen()) window.pet.reportHit(true);
+  // 只有这里知道「光标已经出了窗口」。离开时不主动放行，主进程会一直停在 CLICKABLE，
+  // 之后再从透明角落进来就得等两帧才能纠正 —— 当场放掉。
+  // 拖拽/旋转/按住鼠标期间绝不能放行：一旦切成穿透，后续 mousemove/mouseup 就收不到。
+  if (!p.inside && !dragging && !orbiting && !pointerDown && lastCaptureSent !== false) {
+    hovering = false;
+    hitPending = 0;
+    sendCapture(false);
+  }
 });
 
-function setIgnoreMouse(ignore) {
-  if (ignore === ignoring) return;
-  ignoring = ignore;
-  window.pet.setIgnoreMouse(ignore);
+/* 浮层是否开着（设置面板 / 右键菜单 / 模型库 / 动画库） */
+function overlayOpen() {
+  return panelOpen()
+    || ctxmenu.classList.contains('show')
+    || modellib.classList.contains('show')
+    || animlib.classList.contains('show');
+}
+
+/* 这个点是否真的落在浮层上（elementFromPoint 连带圆角、内边距一起算准）。
+ * 浮层开着 ≠ 整窗接管：浮层以外的透明区必须继续穿透，否则底下所有窗口都点不着。 */
+function overlayHitAt(x, y) {
+  if (!overlayOpen()) return false;
+  const el = document.elementFromPoint(x, y);
+  return !!(el && el.closest && el.closest('#panel, #modellib, #animlib, #ctxmenu'));
+}
+
+/* 浮层状态变化后：下一帧按当前落点重算一次穿透状态（不再整窗接管） */
+function markOverlayChanged() {
+  hoverPoint.dirty = true;
+  if (overlayHitAt(hoverPoint.x, hoverPoint.y)) sendCapture(true);
 }
 
 function probeAt(x, y) {
@@ -3436,23 +3491,20 @@ window.addEventListener('mousemove', (e) => {
     sway.vel.y = dy;
     window.pet.dragWindow(dx, dy);
     lastScreen = { x: e.screenX, y: e.screenY };
-    hoverPoint.dirty = true;
     return;
   }
   updatePointerWorld(e.clientX, e.clientY);
   hoverPoint.x = e.clientX;
   hoverPoint.y = e.clientY;
   hoverPoint.inside = true;
-  hoverPoint.dirty = true;
-  if (panelOpen()) setIgnoreMouse(false);
 });
 
 window.addEventListener('mouseleave', () => {
   hoverPoint.inside = false;
-  hoverPoint.dirty = true;
 });
 
 window.addEventListener('mousedown', (e) => {
+  pointerDown = true;   // 按下期间恒接管，滑杆/选择框拖到界外也不会突然穿透
   // 菜单 / 模型库 / 动画库 / 设置面板上的点击只交给它们自己，不进入拖拽
   if (e.target.closest('#ctxmenu, #modellib, #animlib, #panel')) return;
   if (ctxmenu.classList.contains('show')) { closeCtx(); return; }
@@ -3480,6 +3532,7 @@ window.addEventListener('mousedown', (e) => {
 });
 
 window.addEventListener('mouseup', () => {
+  pointerDown = false;
   if (orbiting) { orbiting = false; lastScreen = null; document.body.style.cursor = 'default'; return; }
   if (dragging && !peek.on && dragMoved < 4) {
     // 点一下没拖动 = 摸头
@@ -3609,13 +3662,21 @@ function openCtx(x, y) {
   };
   put(visibleLimit());                       // 缓存值先摆一次，避免等 IPC 时闪在旧位置
   refreshUiEnv().then(() => put(visibleLimit()));   // 拿到真实窗口/屏幕矩形后再校正
-  setIgnoreMouse(false);
+  markOverlayChanged();                     // 菜单要能点：只接管菜单那一块，别的地方照旧穿透
 }
 
 function closeCtx() {
   ctxmenu.classList.remove('show');
-  if (!panelOpen()) hoverPoint.dirty = true;
+  markOverlayChanged();   // 菜单没了：这块该穿透就穿透，该接管的（模型/面板）重新算
 }
+
+// 透明区已经是真穿透了：点到桌面别的窗口时本窗口收不到 mousedown，
+// 靠失焦把右键菜单收掉，不然菜单会一直挂在那儿
+window.addEventListener('blur', () => {
+  // 失焦时鼠标多半已经在别的窗口上：按住的标记不清掉会一直卡着「恒接管」
+  pointerDown = false;
+  if (ctxmenu.classList.contains('show')) closeCtx();
+});
 
 ctxmenu.addEventListener('click', (e) => {
   const it = e.target.closest('.mi');
@@ -3665,7 +3726,7 @@ async function openModelLib(hint, forceScan) {
   panel.classList.remove('show');   // 两个面板同一位置，别叠在一起
   animlib.classList.remove('show');
   modellib.classList.add('show');
-  setIgnoreMouse(false);
+  markOverlayChanged();             // 模型库要能点：只接管库那一块，别的地方照旧穿透
   setLibHint(hint || '');
   if (forceScan || !libLoadedOnce) {
     libLoadedOnce = true;
@@ -3675,7 +3736,7 @@ async function openModelLib(hint, forceScan) {
 
 function closeModelLib() {
   modellib.classList.remove('show');
-  if (!panelOpen()) hoverPoint.dirty = true;
+  markOverlayChanged();   // 库没了：这块该穿透就穿透，该接管的重新算
 }
 
 function fmtSize(n) {
@@ -3862,11 +3923,10 @@ if (btnUserMigrate) {
 function togglePanel() {
   panel.classList.toggle('show');
   if (panel.classList.contains('show')) {
-    // 面板打开时不要点击穿透，否则点不到按钮
-    window.pet.setIgnoreMouse(false);
-    ignoring = false;
+    // 面板只在它自己那块接管鼠标，面板以外的透明区照常穿透
     syncUi();
   }
+  markOverlayChanged();   // 开/关都要重算：开则立刻接管面板，关则按当前命中放行
 }
 
 function syncUi() {
@@ -4145,7 +4205,7 @@ function pickAnimPos(mx, my, w, h, cov) {
 async function openAnimLib(mx, my) {
   panel.classList.remove('show');
   modellib.classList.remove('show');
-  setIgnoreMouse(false);
+  markOverlayChanged();             // 关掉的浮层要按当前落点重算（这里通常落回穿透）
 
   // 先隐形上屏量尺寸（隐藏只影响绘制，不影响布局）
   animlib.style.visibility = 'hidden';
@@ -4166,6 +4226,7 @@ async function openAnimLib(mx, my) {
   animlib.style.left = Math.round(clamp(pos.x, lim.l, Math.max(lim.l, lim.r - rect.width))) + 'px';
   animlib.style.top = Math.round(clamp(pos.y, lim.t, Math.max(lim.t, lim.b - rect.height))) + 'px';
   animlib.style.visibility = '';
+  markOverlayChanged();   // 库已经摆好位置：光标若正落在它身上，立刻接管这一块
 
   updateDirLabels();
   await loadAnimIndex(true);
@@ -4173,7 +4234,7 @@ async function openAnimLib(mx, my) {
 
 function closeAnimLib() {
   animlib.classList.remove('show');
-  if (!panelOpen()) hoverPoint.dirty = true;
+  markOverlayChanged();   // 库没了：这块该穿透就穿透，该接管的重新算
 }
 
 async function fetchAnimData(name) {
