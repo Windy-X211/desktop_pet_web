@@ -1,0 +1,363 @@
+{
+  "model": "镇海",
+  "file": "E:\\vrm模型\\镇海_20261205_001\\镇海.vrm",
+  "ms": 16522,
+  "vrmVersion": "1",
+  "bones": 522,
+  "meshes": 29,
+  "spring": {
+    "joints": 224,
+    "chains": 51,
+    "colliders": 158
+  },
+  "cloth": {
+    "hair": 16336,
+    "skirt": 37163,
+    "other": 7030
+  },
+  "chains": [
+    {
+      "root": "hairA2",
+      "len": 1,
+      "groups": 1,
+      "hosts": "head,hips,leftFoot,leftHand,leftLowerLeg,leftShoulder,leftUpperLeg,liusu_A1,neck,rightFoot,rightHand,rightLowerLeg,rightShoulder,rightUpperLeg,右手捩,右腕捩,左手捩,左腕捩"
+    },
+    {
+      "root": "hairB3",
+      "len": 1,
+      "groups": 1,
+      "hosts": "head,hips,leftFoot,leftHand,leftLowerLeg,leftShoulder,leftUpperLeg,liusu_A1,neck,rightFoot,rightHand,rightLowerLeg,rightShoulder,rightUpperLeg,右手捩,右腕捩,左手捩,左腕捩"
+    },
+    {
+      "root": "hairC4",
+      "len": 1,
+      "groups": 1,
+      "hosts": "head,hips,leftFoot,leftHand,leftLowerLeg,leftShoulder,leftUpperLeg,liusu_A1,neck,rightFoot,rightHand,rightLowerLeg,rightShoulder,rightUpperLeg,右手捩,右腕捩,左手捩,左腕捩"
+    },
+    {
+      "root": "hairD1",
+      "len": 1,
+      "groups": 1,
+      "hosts": "head,hips,leftFoot,leftHand,leftLowerLeg,leftShoulder,leftUpperLeg,liusu_A1,neck,rightFoot,rightHand,rightLowerLeg,rightShoulder,rightUpperLeg,右手捩,右腕捩,左手捩,左腕捩"
+    },
+    {
+      "root": "hairE1",
+      "len": 5,
+      "groups": 1,
+      "hosts": "head,hips,leftFoot,leftHand,leftLowerLeg,leftShoulder,leftUpperLeg,liusu_A1,neck,rightFoot,rightHand,rightLowerLeg,rightShoulder,rightUpperLeg,右手捩,右腕捩,左手捩,左腕捩"
+    },
+    {
+      "root": "hairF1",
+      "len": 5,
+      "groups": 1,
+      "hosts": "head,hips,leftFoot,leftHand,leftLowerLeg,leftShoulder,leftUpperLeg,liusu_A1,neck,rightFoot,rightHand,rightLowerLeg,rightShoulder,rightUpperLeg,右手捩,右腕捩,左手捩,左腕捩"
+    },
+    {
+      "root": "hairG1",
+      "len": 4,
+      "groups": 1,
+      "hosts": "head,hips,leftFoot,leftHand,leftLowerLeg,leftShoulder,leftUpperLeg,liusu_A1,neck,rightFoot,rightHand,rightLowerLeg,rightShoulder,rightUpperLeg,右手捩,右腕捩,左手捩,左腕捩"
+    },
+    {
+      "root": "hairH2",
+      "len": 1,
+      "groups": 1,
+      "hosts": "head,hips,leftFoot,leftHand,leftLowerLeg,leftShoulder,leftUpperLeg,liusu_A1,neck,rightFoot,rightHand,rightLowerLeg,rightShoulder,rightUpperLeg,右手捩,右腕捩,左手捩,左腕捩"
+    },
+    {
+      "root": "hairI3",
+      "len": 1,
+      "groups": 1,
+      "hosts": "head,hips,leftFoot,leftHand,leftLowerLeg,leftShoulder,leftUpperLeg,liusu_A1,neck,rightFoot,rightHand,rightLowerLeg,rightShoulder,rightUpperLeg,右手捩,右腕捩,左手捩,左腕捩"
+    },
+    {
+      "root": "hairJ4",
+      "len": 1,
+      "groups": 1,
+      "hosts": "head,hips,leftFoot,leftHand,leftLowerLeg,leftShoulder,leftUpperLeg,liusu_A1,neck,rightFoot,rightHand,rightLowerLeg,rightShoulder,rightUpperLeg,右手捩,右腕捩,左手捩,左腕捩"
+    },
+    {
+      "root": "hairL4",
+      "len": 1,
+      "groups": 1,
+      "hosts": "chest,head,hips,leftFoot,leftHand,leftLowerLeg,leftShoulder,leftUpperLeg,liusu_A1,neck,rightFoot,rightHand,rightLowerLeg,rightShoulder,rightUpperLeg,spine,右手捩,右腕捩,左手捩,左腕捩"
+    },
+    {
+      "root": "hairN4",
+      "len": 1,
+      "groups": 1,
+      "hosts": "head,hips,leftFoot,leftHand,leftLowerLeg,leftShoulder,leftUpperLeg,liusu_A1,neck,rightFoot,rightHand,rightLowerLeg,rightShoulder,rightUpperLeg,右手捩,右腕捩,左手捩,左腕捩"
+    },
+    {
+      "root": "hairO4",
+      "len": 1,
+      "groups": 1,
+      "hosts": "head,hips,leftFoot,leftHand,leftLowerLeg,leftShoulder,leftUpperLeg,liusu_A1,neck,rightFoot,rightHand,rightLowerLeg,rightShoulder,rightUpperLeg,右手捩,右腕捩,左手捩,左腕捩"
+    },
+    {
+      "root": "hairP4",
+      "len": 1,
+      "groups": 1,
+      "hosts": "head,hips,leftFoot,leftHand,leftLowerLeg,leftShoulder,leftUpperLeg,liusu_A1,neck,rightFoot,rightHand,rightLowerLeg,rightShoulder,rightUpperLeg,右手捩,右腕捩,左手捩,左腕捩"
+    },
+    {
+      "root": "hairQ4",
+      "len": 1,
+      "groups": 1,
+      "hosts": "head,hips,leftFoot,leftHand,leftLowerLeg,leftShoulder,leftUpperLeg,liusu_A1,neck,rightFoot,rightHand,rightLowerLeg,rightShoulder,rightUpperLeg,右手捩,右腕捩,左手捩,左腕捩"
+    },
+    {
+      "root": "liusu_B1",
+      "len": 5,
+      "groups": 1,
+      "hosts": "chest,hairB2,hairI2,hairK4,hairK5,hairL3,hairM4,hairM5,head,hips,leftFoot,leftHand,leftLowerLeg,leftShoulder,leftUpperLeg,neck,rightFoot,rightHand,rightLowerLeg,rightShoulder,rightUpperLeg,spine,右手捩,右腕捩,左手捩,左腕捩"
+    },
+    {
+      "root": "liusu_C1",
+      "len": 5,
+      "groups": 1,
+      "hosts": "chest,hairB2,hairI2,hairK4,hairK5,hairL3,hairM4,hairM5,head,hips,leftFoot,leftHand,leftLowerLeg,leftShoulder,leftUpperLeg,neck,rightFoot,rightHand,rightLowerLeg,rightShoulder,rightUpperLeg,spine,右手捩,右腕捩,左手捩,左腕捩"
+    }
+  ],
+  "fittedFill": [
+    {
+      "role": "leftLowerArm",
+      "rCoreCm": 2
+    },
+    {
+      "role": "leftLowerArm",
+      "rCoreCm": 2.5
+    },
+    {
+      "role": "leftLowerArm",
+      "rCoreCm": 2
+    },
+    {
+      "role": "rightLowerArm",
+      "rCoreCm": 2.1
+    },
+    {
+      "role": "rightLowerArm",
+      "rCoreCm": 2.4
+    },
+    {
+      "role": "rightLowerArm",
+      "rCoreCm": 1.9
+    },
+    {
+      "role": "leftUpperArm",
+      "rCoreCm": 2.2
+    },
+    {
+      "role": "leftUpperArm",
+      "rCoreCm": 3.7
+    },
+    {
+      "role": "leftUpperArm",
+      "rCoreCm": 2.7
+    },
+    {
+      "role": "rightUpperArm",
+      "rCoreCm": 2.7
+    },
+    {
+      "role": "rightUpperArm",
+      "rCoreCm": 3.7
+    },
+    {
+      "role": "rightUpperArm",
+      "rCoreCm": 2.2
+    }
+  ],
+  "poses": [
+    {
+      "pose": "rest 静息",
+      "skirt": {
+        "count": 6968,
+        "pct": 18.7,
+        "max": 10.2,
+        "mean": 1.7,
+        "uncovered": 6100,
+        "covered": 868,
+        "worst": "rightUpperLeg"
+      },
+      "hair": {
+        "count": 2,
+        "pct": 0,
+        "max": 0.5,
+        "mean": 0.5,
+        "uncovered": 2,
+        "covered": 0,
+        "worst": "head"
+      }
+    },
+    {
+      "pose": "walk 行走前摆45°",
+      "skirt": {
+        "count": 10202,
+        "pct": 27.5,
+        "max": 10.8,
+        "mean": 2.2,
+        "uncovered": 8146,
+        "covered": 2056,
+        "worst": "leftUpperLeg"
+      },
+      "hair": {
+        "count": 2,
+        "pct": 0,
+        "max": 0.5,
+        "mean": 0.5,
+        "uncovered": 2,
+        "covered": 0,
+        "worst": "head"
+      }
+    },
+    {
+      "pose": "sit 屈髋90°直腿",
+      "skirt": {
+        "count": 17121,
+        "pct": 46.1,
+        "max": 7.5,
+        "mean": 2.2,
+        "uncovered": 16363,
+        "covered": 758,
+        "worst": "leftUpperLeg"
+      },
+      "hair": {
+        "count": 2,
+        "pct": 0,
+        "max": 0.5,
+        "mean": 0.5,
+        "uncovered": 2,
+        "covered": 0,
+        "worst": "head"
+      }
+    },
+    {
+      "pose": "sit 屈髋+屈膝90°",
+      "skirt": {
+        "count": 17121,
+        "pct": 46.1,
+        "max": 7.5,
+        "mean": 2.2,
+        "uncovered": 16363,
+        "covered": 758,
+        "worst": "leftUpperLeg"
+      },
+      "hair": {
+        "count": 2,
+        "pct": 0,
+        "max": 0.5,
+        "mean": 0.5,
+        "uncovered": 2,
+        "covered": 0,
+        "worst": "head"
+      }
+    },
+    {
+      "pose": "cross 双腿内收交叉",
+      "skirt": {
+        "count": 9172,
+        "pct": 24.7,
+        "max": 10.7,
+        "mean": 2.1,
+        "uncovered": 8216,
+        "covered": 956,
+        "worst": "leftUpperLeg"
+      },
+      "hair": {
+        "count": 2,
+        "pct": 0,
+        "max": 0.5,
+        "mean": 0.5,
+        "uncovered": 2,
+        "covered": 0,
+        "worst": "head"
+      }
+    },
+    {
+      "pose": "kneeUp 高抬膝110°",
+      "skirt": {
+        "count": 17980,
+        "pct": 48.4,
+        "max": 10.2,
+        "mean": 2.5,
+        "uncovered": 17248,
+        "covered": 732,
+        "worst": "leftUpperLeg"
+      },
+      "hair": {
+        "count": 2,
+        "pct": 0,
+        "max": 0.5,
+        "mean": 0.5,
+        "uncovered": 2,
+        "covered": 0,
+        "worst": "head"
+      }
+    },
+    {
+      "pose": "armsCross 双臂抱胸",
+      "skirt": {
+        "count": 6968,
+        "pct": 18.7,
+        "max": 10.2,
+        "mean": 1.7,
+        "uncovered": 6100,
+        "covered": 868,
+        "worst": "rightUpperLeg"
+      },
+      "hair": {
+        "count": 2,
+        "pct": 0,
+        "max": 0.5,
+        "mean": 0.5,
+        "uncovered": 2,
+        "covered": 0,
+        "worst": "head"
+      }
+    },
+    {
+      "pose": "headDown 低头35°+转头40°",
+      "skirt": {
+        "count": 6443,
+        "pct": 17.3,
+        "max": 10.2,
+        "mean": 1.6,
+        "uncovered": 5575,
+        "covered": 868,
+        "worst": "leftUpperLeg"
+      },
+      "hair": {
+        "count": 2,
+        "pct": 0,
+        "max": 0.5,
+        "mean": 0.5,
+        "uncovered": 2,
+        "covered": 0,
+        "worst": "head"
+      }
+    },
+    {
+      "pose": "twist 扭转30°+屈髋60°",
+      "skirt": {
+        "count": 8694,
+        "pct": 23.4,
+        "max": 10.9,
+        "mean": 2.9,
+        "uncovered": 6239,
+        "covered": 2455,
+        "worst": "rightUpperLeg"
+      },
+      "hair": {
+        "count": 2,
+        "pct": 0,
+        "max": 0.5,
+        "mean": 0.5,
+        "uncovered": 2,
+        "covered": 0,
+        "worst": "head"
+      }
+    }
+  ]
+}

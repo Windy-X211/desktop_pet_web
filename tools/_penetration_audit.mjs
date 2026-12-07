@@ -23,6 +23,7 @@ import { fileURLToPath } from 'node:url';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+import { calibrateColliders } from '../renderer/collider_calib.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const D2R = Math.PI / 180;
@@ -409,10 +410,17 @@ function runPose(vrm, meshes, bodyItems, cloth) {
 
 /* ============================ 10. 主流程 ============================ */
 
-async function audit(file, outRoot) {
+async function audit(file, outRoot, withCalib = false) {
   const t0 = Date.now();
   const vrm = await loadVRM(file);
   const meshes = collectMeshes(vrm);
+  // --calib：先跑一遍运行时碰撞体自校准，再量穿透（用于对比校准前后）
+  let calib = null;
+  if (withCalib) {
+    const r = calibrateColliders(vrm, {});
+    calib = r.ok ? { total: r.total, rows: r.rows } : { error: r.reason };
+    vrm.scene.updateMatrixWorld(true);
+  }
 
   const roleOf = new Map();
   const roleBone = {};
@@ -485,6 +493,7 @@ async function audit(file, outRoot) {
     cloth: { hair: cloth.hair.length, skirt: cloth.skirt.length, other: cloth.other.length },
     chains: chainSummary,
     fittedFill: fitted.map((f) => ({ role: f.role, rCoreCm: +(f.rCore * 100).toFixed(1) })),
+    calib,
     poses: results,
   };
   fs.writeFileSync(path.join(dir, 'report.json'), JSON.stringify(report, null, 2));
@@ -495,6 +504,7 @@ async function audit(file, outRoot) {
   md.push(`- VRM ${report.vrmVersion} · 骨骼 ${boneCount} · 蒙皮网格 ${meshes.length} · 耗时 ${((Date.now() - t0) / 1000).toFixed(1)}s`);
   md.push(`- springBone：${info.jointCount} 关节 / ${info.chainCount} 链 / **${info.colliderCount} 碰撞体**`);
   md.push(`- 布料顶点：发 ${cloth.hair.length} / 裙 ${cloth.skirt.length} / 其他 ${cloth.other.length}\n`);
+  if (calib) md.push(`- 碰撞体自校准：${calib.error ? '失败 ' + calib.error : `收缩 ${calib.total} 个`}\n`);
   md.push(`## 链条 → 挂载的碰撞体部位\n`);
   md.push(`| 链 | 关节数 | 碰撞体组 | 覆盖部位 |`);
   md.push(`| --- | --- | --- | --- |`);
@@ -510,9 +520,11 @@ async function audit(file, outRoot) {
 }
 
 /* ---------- CLI ---------- */
+const outRootName = path.join(HERE, '_audit');
 const argv = process.argv.slice(2);
 const getArg = (k, d = null) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : d; };
-const outRoot = path.resolve(getArg('--out', path.join(HERE, '_audit')));
+const withCalib = argv.includes('--calib');
+const outRoot = path.resolve(getArg('--out', withCalib ? path.join(HERE, '_audit_calib') : outRootName));
 const files = [];
 if (getArg('--model')) files.push(path.resolve(getArg('--model')));
 if (getArg('--dir')) for (const f of fs.readdirSync(getArg('--dir'))) if (/\.vrm$/i.test(f)) files.push(path.join(getArg('--dir'), f));
@@ -521,7 +533,7 @@ if (!files.length) { console.error('用法: --model <a.vrm> | --dir <目录> [--
 for (const f of files) {
   console.log(`\n=== ${path.basename(f)} ===`);
   try {
-    const r = await audit(f, outRoot);
+    const r = await audit(f, outRoot, withCalib);
     console.log(`骨骼 ${r.bones} / 网格 ${r.meshes} / 关节 ${r.spring.joints} / 链 ${r.spring.chains} / 碰撞体 ${r.spring.colliders}`);
     console.log(`布料：发 ${r.cloth.hair} / 裙 ${r.cloth.skirt} / 其他 ${r.cloth.other}`);
     for (const p of r.poses) {

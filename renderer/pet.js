@@ -6,6 +6,7 @@ import { restInfoFromVrm, createRetargeter } from './retarget.js';
 import { createMotionLayer } from './motion_layer.js';
 import { createHandFollow, solveArm } from './hand_follow.js';
 import { createFootFollow } from './foot_follow.js';
+import { calibrateColliders, summarizeCalibration } from './collider_calib.js';
 
 /* ============================ 动作自匹配 ============================
  * BVH 动作文件（format: 'srcquat'）只存源骨架自己的旋转，跟模型无关；
@@ -128,6 +129,7 @@ const DEFAULT_SETTINGS = {
   peekDepth: 0,       // 藏深档（米，正数=藏更靠外、露出更少；内缩量 insetM 减去它），菜单 ±调
   peekEdges: true,    // 靠边（屏边 / 窗口边）站久了会藏起来露头
   springLate: true,   // 弹簧物理后置：等所有骨骼写完再算头发/裙子，坐姿不再慢一帧
+  calibrateColliders: true, // 载入时按蒙皮实测肉芯重标 springBone 碰撞体半径
   model: ''
 };
 let settings = { ...DEFAULT_SETTINGS };
@@ -2938,6 +2940,17 @@ async function loadModel() {
     const q = b.node.getWorldQuaternion(new THREE.Quaternion());
     const p = b.node.getWorldPosition(new THREE.Vector3());
     RESTW.set(k, { q: [q.x, q.y, q.z, q.w], p: [p.x, p.y, p.z] });
+  }
+
+  // 碰撞体自校准：作者手摆的碰撞体和真实肉芯经常差一倍，这里按蒙皮实测重标半径。
+  // 只改内存里的 shape.radius，不动模型文件；settings.calibrateColliders=false 可关。
+  if (settings.calibrateColliders !== false) {
+    try {
+      const res = calibrateColliders(vrm, { strength: settings.calibrateStrength ?? 1 });
+      console.log(summarizeCalibration(res));
+    } catch (e) {
+      console.warn('[calib] 校准失败，保留原碰撞体', e);
+    }
   }
 
   // normalized 骨骼表：生命周期由 vrm.update 内部驱动，我们只写姿态
