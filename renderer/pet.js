@@ -7,6 +7,7 @@ import { createMotionLayer } from './motion_layer.js';
 import { createHandFollow, solveArm } from './hand_follow.js';
 import { createFootFollow } from './foot_follow.js';
 import { calibrateColliders, summarizeCalibration } from './collider_calib.js';
+import { createSkirtPass } from './skirt_pass.js';
 
 /* ============================ 动作自匹配 ============================
  * BVH 动作文件（format: 'srcquat'）只存源骨架自己的旋转，跟模型无关；
@@ -21,6 +22,8 @@ const motionLayer = createMotionLayer();
 const handFollow = createHandFollow();
 /* 脚部跟随光标：同一套思路，但按髋/膝/踝的生理限位夹取（见 foot_follow.js） */
 const footFollow = createFootFollow();
+/* 裙摆解算：接管裙链的积分与碰撞，见 skirt_pass.js */
+const skirtPass = createSkirtPass();
 
 function resetSelfMatch() {
   selfMatch.rest = null;
@@ -130,6 +133,7 @@ const DEFAULT_SETTINGS = {
   peekEdges: true,    // 靠边（屏边 / 窗口边）站久了会藏起来露头
   springLate: true,   // 弹簧物理后置：等所有骨骼写完再算头发/裙子，坐姿不再慢一帧
   calibrateColliders: true, // 载入时按蒙皮实测肉芯重标 springBone 碰撞体半径
+  skirtPass: true,    // 裙摆专用解算：接管裙链，碰撞只做水平推离 + 链长约束
   model: ''
 };
 let settings = { ...DEFAULT_SETTINGS };
@@ -2990,6 +2994,15 @@ async function loadModel() {
     }
   }
 
+  // 裙摆解算：挂载时筛出"根部在胯下、整体朝下"的链，之后每帧接管它们
+  try {
+    const sres = skirtPass.attach(vrm, settings.skirtOptions || {});
+    skirtPass.setEnabled(settings.skirtPass !== false);
+    console.log(`[skirt] ${sres.ok ? `接管 ${sres.chains} 条链 / ${sres.joints} 个关节 / ${sres.colliders} 个身体碰撞体` : '未找到裙链：' + sres.reason}`);
+  } catch (e) {
+    console.warn('[skirt] 挂载失败', e);
+  }
+
   // normalized 骨骼表：生命周期由 vrm.update 内部驱动，我们只写姿态
   NORM.clear();
   NORM_REST.clear();
@@ -3151,6 +3164,8 @@ function updatePosePhase(dt) {
 
 function updatePhysicsPhase(dt) {
   vrm.springBoneManager?.update?.(dt);
+  // 裙链在弹簧之后被接管：弹簧已经把头发/飘带算完，裙子由我们重算并覆盖旋转
+  if (settings.skirtPass !== false) skirtPass.update(dt, true);
   vrm.materials?.forEach?.((m) => m.update?.(dt));
 }
 
