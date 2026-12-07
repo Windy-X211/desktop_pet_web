@@ -1921,9 +1921,15 @@ function peekArms(w) {
   const fwd = camera.getWorldDirection(_pkC).normalize().multiplyScalar(-0.10);
   const tUp = new THREE.Vector3(x, upY, cw.z).add(fwd);
   const near = peekNearHand();                         // 靠边那只手抓边
-  // 内侧对侧手不送边线：肩在身体另一侧，横过去会从躯干穿出，自然收在身前/身侧
+  const far = near === 'left' ? 'right' : 'left';      // 靠里那只对侧手
   solveArm(near, tUp, w, vrm, NORM, true);
   orientPalm(near, w);
+  // 靠里这只手同样补 IK：目标收在肩前下方略前伸，复用夹中线/肘选外侧解，
+  // 避免身体 roll 后前臂、手掌压进躯干（不再只靠保底 swing/raise）。
+  const farUp = NORM.get(far + 'UpperArm');
+  const fs = farUp ? farUp.getWorldPosition(new THREE.Vector3()) : cw;
+  const tFar = new THREE.Vector3(fs.x, fs.y - 0.06, fs.z).add(fwd);
+  solveArm(far, tFar, w, vrm, NORM, false);
   // 诊断：手到底落没落在边线上（每 0.8s 一行）
   if (performance.now() - (peek.logAt || 0) > 800) {
     peek.logAt = performance.now();
