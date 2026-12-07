@@ -14,11 +14,9 @@
 //   node tools/nl2mpl.mjs "..." --api ollama --model qwen2.5:7b --play
 //   node tools/nl2mpl.mjs "..." --api openai --base https://api.openai.com/v1 --key sk-xxx --model gpt-4o-mini
 //
-// 模型接口/密钥的预设位置（优先级从高到低）：
-//   --api/--base/--model/--key 命令行
-//   MPL_API / MPL_BASE / MPL_MODEL / MPL_KEY 环境变量
-//   config.json 的 "mpl" 段：{ "api": "openai", "base": "...", "model": "...", "key": "..." }
-//   都没有 → agent 模式
+// 模型接口/密钥只走命令行参数（不读文件、不写文件，避免密钥落盘）：
+//   --api ollama|openai  --base <接口地址>  --key <密钥>  --model <模型名>
+//   不传 --api（或写 --api agent）→ agent 模式，不调用任何外部模型
 //
 // 设计：模型只负责产出 MPL 文本，语法/几何校验交给 mpl2stream 的 --dump（同一套解析器，
 // 不会出现"两套规则"）。校验失败时把编译器原文错误回喂给模型重试，最多 --tries 次。
@@ -38,29 +36,41 @@ const arg = (k, d = null) => {
   return i < 0 ? d : (argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : true);
 };
 
-// 预设优先级：命令行 > 环境变量 > config.json 的 mpl 段 > 内置默认（agent 模式）
+// config.json 只用来兜底端口；模型接口与密钥一律由命令行传入
 function loadCfg() {
   try {
-    return JSON.parse(fs.readFileSync('config.json', 'utf8')).mpl || {};
+    return JSON.parse(fs.readFileSync('config.json', 'utf8'));
   } catch {
     return {};
   }
 }
 const CFG = loadCfg();
-const pick = (k, env, dft) => arg(k) ?? process.env[env] ?? CFG[k] ?? dft;
 
 const PROMPT = argv[0] && !argv[0].startsWith('--') ? argv[0] : null;
 const CHECK = arg('check');
 const SUBMIT = arg('submit');
 const OUT = arg('out');
-const API = pick('api', 'MPL_API', 'agent');           // agent | ollama | openai
-const BASE = pick('base', 'MPL_BASE', API === 'openai' ? 'https://api.openai.com/v1' : 'http://127.0.0.1:11434');
-const KEY = pick('key', 'MPL_KEY', '');
-const MODEL = pick('model', 'MPL_MODEL', API === 'openai' ? 'gpt-4o-mini' : 'qwen2.5:7b');
+const API = String(arg('api') || 'agent');             // agent | ollama | openai（只能命令行指定）
+const BASE = String(arg('base') || (API === 'openai' ? 'https://api.openai.com/v1' : 'http://127.0.0.1:11434'));
+const KEY = String(arg('key') || '');                  // 只从 --key 取
+const MODEL = String(arg('model') || '');              // 没有默认模型名，外部模型必须自己指定
 const TRIES = Number(arg('tries', 3));
 const PORT = Number(arg('port', CFG.port || 8765));
 const PLAY = !!arg('play');
 const SHOW = !!arg('show');
+
+if (!['agent', 'ollama', 'openai'].includes(API)) {
+  console.error(`[nl2mpl] --api 只支持 agent / ollama / openai，收到：${API}`);
+  process.exit(1);
+}
+if (API !== 'agent' && !MODEL) {
+  console.error('[nl2mpl] 走外部模型必须用 --model 指定模型名，没有默认值，例如：--model qwen2.5:7b');
+  process.exit(1);
+}
+if (API === 'openai' && !KEY) {
+  console.error('[nl2mpl] openai 模式必须用 --key 传密钥，例如：--api openai --base https://api.openai.com/v1 --key sk-xxx --model gpt-4o-mini');
+  process.exit(1);
+}
 
 const USAGE = `用法:
   node tools/nl2mpl.mjs "<自然语言描述>" [--out mpl/x.mpl]         # agent 模式：输出任务简报，由上层 AI 自己写 MPL
@@ -68,8 +78,8 @@ const USAGE = `用法:
   node tools/nl2mpl.mjs --submit - [--play]                       # 同上，但 MPL 正文从 stdin 传入
   node tools/nl2mpl.mjs --text "<MPL 正文>" [--play]              # 同上，正文当参数传（短脚本用）
   node tools/nl2mpl.mjs --check mpl/x.mpl                         # 只校验
-  node tools/nl2mpl.mjs "<描述>" --api ollama|openai [--base --model --key]   # 走外部模型
-参数也可预设：环境变量 MPL_API/MPL_BASE/MPL_MODEL/MPL_KEY，或 config.json 的 "mpl" 段`;
+  node tools/nl2mpl.mjs "<描述>" --api ollama|openai --model <模型名> [--base --key]   # 走外部模型
+模型接口、密钥、模型名只从命令行取：--api --base --key --model（不读 config.json、不读环境变量）`;
 
 if (!PROMPT && !CHECK && !SUBMIT && !arg('text')) {
   console.error(USAGE);
