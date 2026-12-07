@@ -127,6 +127,7 @@ const DEFAULT_SETTINGS = {
   lieLiftPx: 0,       // 躺高微调（px，正数=躺更高），只管躺姿，与坐高独立
   peekDepth: 0,       // 藏深档（米，正数=藏更靠外、露出更少；内缩量 insetM 减去它），菜单 ±调
   peekEdges: true,    // 靠边（屏边 / 窗口边）站久了会藏起来露头
+  springLate: true,   // 弹簧物理后置：等所有骨骼写完再算头发/裙子，坐姿不再慢一帧
   model: ''
 };
 let settings = { ...DEFAULT_SETTINGS };
@@ -1732,7 +1733,7 @@ function applyPeekPosition(ms) {
       // 等价裁剪反推的局部列：边线在窗口内的 x；屏边无裁剪 res，用当前 bounds.x 算
       peek.edgeLocal = Math.round(peek.anchorX - b.x);
       peek.cutOk = true;                         // 屏幕自己裁，不需要 SetWindowRgn
-      peek.lockAt = performance.now() + 260;
+      peek.lockAt = performance.now() + 60;   // 与窗口边同档：裁剪/定位就位后短等 60ms 即开始横移
     }
     peek.cmdX = tx;
     peek.cmdY = Math.round(ty);
@@ -2027,7 +2028,7 @@ function peekStart(anchor) {
   peek.checked = false;
   peek.half = bodyHalfPx();                 // 半身宽必须在正面站姿下量，侧身之后量不准
   peek.yaw = 0;                             // 身体与屏幕平行，不侧身
-  peek.stageAt = performance.now() + (anchor.screen ? 780 : 560);   // 缩出去这一段（屏幕边要靠她自己走，多给点时间）
+  peek.stageAt = performance.now() + 560;   // 缩出去这一段，屏边/窗口边统一时长
   peek.posAt = 0;
   peek.nearFrom = 0;
   stopWalk();
@@ -3077,6 +3078,32 @@ function computeArmBase(upperKey, lowerKey, side) {
 let lastFrame = performance.now();
 let acc = 0;
 
+/* ---- vrm.update(dt) 拆两段 ----
+ * three-vrm 的 vrm.update() 一次做完三件事：
+ *   ① humanoid.update()     把 normalized 骨骼写进 raw（姿态成立）
+ *   ② springBoneManager.update(dt)  用【当前】raw 骨骼给头发/裙子算碰撞
+ *   ③ materials / nodeConstraint
+ *
+ * 问题：坐姿分支的手/脚 IK 写在 vrm.update() 之后，于是弹簧拿的是【上一帧】的腿算碰撞，
+ * 腿一动裙子就慢一帧穿过去。同理流式覆盖、motionLayer 也都压在 update 之后。
+ *
+ * 现在拆开：姿态段照旧在前（IK 需要 raw 已写好），物理段挪到全部骨骼写完之后。
+ * 开关 settings.springLate，关掉即完全还原旧行为。
+ */
+function updatePosePhase(dt) {
+  if (!vrm.humanoid) { vrm.update(dt); return false; }
+  vrm.humanoid.update();
+  vrm.lookAt?.update?.(dt);
+  vrm.expressionManager?.update?.();
+  vrm.nodeConstraintManager?.update?.();
+  return true;
+}
+
+function updatePhysicsPhase(dt) {
+  vrm.springBoneManager?.update?.(dt);
+  vrm.materials?.forEach?.((m) => m.update?.(dt));
+}
+
 function loop(now) {
   requestAnimationFrame(loop);
   const dtRaw = clock.getDelta();
@@ -3152,7 +3179,14 @@ function loop(now) {
     if (peek.on && peek.gripW > 0.02) peekArms(peek.gripW);
     // 依靠抓边：两手 IK 到竖边线（与藏身同一后置位置，压在 handFollow 之后）
     if ((seat.mode === 'edgeL' || seat.mode === 'edgeR') && seat.w > 0.02) seatEdgeArms(seat.w);
-    vrm.update(dt);
+    const springLate = settings.springLate !== false;
+    let physicsDone = false;
+    if (!springLate) {
+      vrm.update(dt);          // 旧行为：一次做完姿态 + 物理
+      physicsDone = true;
+    } else if (!updatePosePhase(dt)) {
+      physicsDone = true;      // 异常模型：内部已回落成完整 update，别再算一次物理
+    }
     updateStreamFade(dt);
     applyStreamOverrides();
     // 坐姿后置轨：片子落 raw 之后，follow 直接在 raw 骨骼上叠加手/脚 IK；
@@ -3190,6 +3224,8 @@ function loop(now) {
       lookScale: animActive() ? 0.35 : 1,
       t: now / 1000
     });
+    // 物理段：所有骨骼（normalized / raw / 流式 / IK / 补充层）都写完之后再算头发裙子
+    if (springLate && !physicsDone) updatePhysicsPhase(dt);
     updateRegions();
     updateBubblePosition();
   }
