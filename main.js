@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, screen, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, screen, dialog, shell, Tray, Menu, nativeImage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -117,6 +117,7 @@ const modelPath = () => {
 };
 
 let win = null;
+let tray = null;
 let baseUrl = '';
 const pending = new Map();
 let reqSeq = 0;
@@ -468,6 +469,77 @@ function createWindow() {
   win.on('closed', () => { win = null; });
 
   startHoverPoll();
+}
+
+/* ---------------- 托盘 ----------------
+ * 桌宠是透明穿透窗，没有标题栏也没有任务栏按钮，没有托盘就没法退出。
+ * 图标用代码画（免装资源文件）：猫头 = 圆 + 两只三角耳，128 画完缩到 32 抗锯齿。 */
+function makeTrayIcon() {
+  const N = 128, U = N / 32; // U：128 → 32 坐标系换算
+  const raw = Buffer.alloc(N * N * 4);
+  const inCircle = (x, y, cx, cy, r) => (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r;
+  const inTri = (px, py, ax, ay, bx, by, cx, cy) => {
+    const d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);
+    const d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy);
+    const d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay);
+    const neg = d1 < 0 || d2 < 0 || d3 < 0;
+    const pos = d1 > 0 || d2 > 0 || d3 > 0;
+    return !(neg && pos);
+  };
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+      const fx = (x + 0.5) / U, fy = (y + 0.5) / U;
+      const hit = inCircle(fx, fy, 16, 18.5, 11.2)
+        || inTri(fx, fy, 6.2, 11.6, 8.4, 3.2, 14.0, 8.6)
+        || inTri(fx, fy, 25.8, 11.6, 23.6, 3.2, 18.0, 8.6);
+      const i = (y * N + x) * 4;
+      raw[i] = 0x7e;      // B
+      raw[i + 1] = 0x6c;  // G
+      raw[i + 2] = 0xe8;  // R  → #E86C7E
+      raw[i + 3] = hit ? 0xff : 0x00;
+    }
+  }
+  return nativeImage.createFromBitmap(raw, { width: N, height: N })
+    .resize({ width: 32, height: 32, quality: 'best' });
+}
+
+function togglePetWindow() {
+  if (!win) return;
+  if (win.isVisible()) win.hide();
+  else win.show();
+  refreshTrayMenu();
+}
+
+function refreshTrayMenu() {
+  if (!tray) return;
+  const visible = !!win && win.isVisible();
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: visible ? '隐藏桌宠' : '显示桌宠', click: togglePetWindow },
+    { label: '重新载入模型', click: () => { if (win) win.webContents.reload(); } },
+    { type: 'separator' },
+    { label: '退出', click: () => { app.quit(); } },
+  ]));
+}
+
+function createTray() {
+  if (tray) return;
+  try {
+    tray = new Tray(makeTrayIcon());
+  } catch (e) {
+    log('[tray] 创建失败', e.message);
+    tray = null;
+    return;
+  }
+  tray.setToolTip('桌宠 · 左键显示/隐藏，右键菜单');
+  tray.on('click', togglePetWindow);
+  refreshTrayMenu();
+  log('[tray] 已创建');
+}
+
+function destroyTray() {
+  if (!tray) return;
+  try { tray.destroy(); } catch (_) {}
+  tray = null;
 }
 
 /* ---------------- 置顶临时覆盖（坐窗口 / 躲窗口边） ----------------
@@ -1438,6 +1510,7 @@ function startBridge() {
 app.whenReady().then(async () => {
   await startStaticServer();
     createWindow();
+  createTray();
   startBridge();
   if (settings.windowSit !== false) startRectScan();
   // 枚举器意外退出后自愈（改脚本调试期间最多 3s 一次重启）
@@ -1475,7 +1548,7 @@ async function runSelfTest() {
 }
 
 app.on('window-all-closed', () => app.quit());
-app.on('before-quit', () => { stopRectScan(); if (seatTimer) { clearInterval(seatTimer); seatTimer = null; } });
+app.on('before-quit', () => { destroyTray(); stopRectScan(); if (seatTimer) { clearInterval(seatTimer); seatTimer = null; } });
 
 
 
