@@ -29,14 +29,14 @@ const ROLE_LIST = [
 export const SKIRT_DEFAULTS = {
   gravity: -9.8,
   drag: 0.16,           // 每子步速度衰减
-  subStepHz: 120,
-  maxSubSteps: 4,
-  iterations: 3,        // 链长 + 碰撞 交替迭代次数
+  subStepHz: 100,
+  maxSubSteps: 2,
+  iterations: 2,        // 链长 + 碰撞 交替迭代次数（性能敏感）
   verticalPush: 0.15,   // 碰撞推离保留多少竖直分量；0 = 纯水平（布绕到一边）
   pushLimit: 0.03,      // 单个子步最大推离量（米）
   friction: 0.25,       // 0 = 推完贴回去，1 = 完全不动
   tipGravity: 0.75,     // 末端额外重力权重
-  maxJoints: 240,       // 最多接管多少关节，超了就停（性能保护）
+  maxJoints: 160,       // 最多接管多少关节，超了就停（性能保护）
 };
 
 const _v1 = new THREE.Vector3();
@@ -66,6 +66,10 @@ export function createSkirtPass() {
   let opts = { ...SKIRT_DEFAULTS };
   let acc = 0;
   let enabled = true;
+  let yLimit = 1.2;
+  // 每帧只算一次的世界空间胶囊缓存（热循环里只做标量运算，不再碰 Vector3/matrixWorld）
+  const capsWorld = [];
+  let capCount = 0;
 
   /* ---------- 挂载：筛出裙链与身体碰撞体 ---------- */
   function attach(vrm, options = {}) {
@@ -85,9 +89,14 @@ export function createSkirtPass() {
     }
     const hips = vrm.humanoid?.getRawBoneNode?.('hips');
     const hipsY = hips ? hips.getWorldPosition(new THREE.Vector3()).y : 0.9;
+    yLimit = hipsY + 0.05;   // 腰部以上的布不参与这套解算
 
-    for (const c of vrm.springBoneManager.colliders || []) {
-      if (!c?.parent || !roleOf.has(c.parent)) continue;   // 布料自碰撞体不参与
+    // 裙子只会碰到腰以下这几处，手臂/手指碰撞体全部剔除，热循环少一大半
+const SKIRT_ROLES = new Set(['hips', 'leftUpperLeg', 'rightUpperLeg', 'leftLowerLeg', 'rightLowerLeg', 'leftFoot', 'rightFoot']);
+
+for (const c of vrm.springBoneManager.colliders || []) {
+      if (!c?.parent) continue;
+      if (!SKIRT_ROLES.has(roleOf.get(c.parent))) continue;   // 非腰腿碰撞体、布料自碰撞体都不参与
       if (!(c.shape?.radius > 0)) continue;
       colliders.push({ obj: c, r: c.shape.radius });
     }
@@ -176,41 +185,40 @@ export function createSkirtPass() {
           b.copy(a).addScaledVector(_v1, len);
         }
       }
-      // 3) 碰撞推离
+      // 3) 碰撞推离（只用每帧缓存好的标量胶囊）
       for (const ch of chains) {
         for (let i = 1; i < ch.n; i++) {
           const p = ch.origins[i];
-          for (const c of colliders) {
-            const obj = c.obj;
-            _p0.copy(obj.shape.offset || _zero);
-            obj.localToWorld(_p0);
-            let end = _p0;
-            if (obj.shape.tail) {
-              _p1.copy(obj.shape.tail);
-              obj.localToWorld(_p1);
-              end = _p1;
+          if (p.y > yLimit) continue;             // 腰以上的布不管
+          for (let k = 0; k < capCount; k++) {
+            const cap = capsWorld[k];
+            let t = 0;
+            if (cap.l2 > 1e-12) {
+              t = ((p.x - cap.x0) * cap.ex + (p.y - cap.y0) * cap.ey + (p.z - cap.z0) * cap.ez) / cap.l2;
+              t = t < 0 ? 0 : (t > 1 ? 1 : t);
             }
-            const near = closestOnSeg(p, _p0, end, _v2);
-            _v1.subVectors(p, near);
-            const dist = _v1.length();
-            if (dist >= c.r) continue;
-            const need = Math.min(c.r - dist, opts.pushLimit);
+            let nx = p.x - (cap.x0 + cap.ex * t);
+            let ny = p.y - (cap.y0 + cap.ey * t);
+            let nz = p.z - (cap.z0 + cap.ez * t);
+            const d2 = nx * nx + ny * ny + nz * nz;
+            if (d2 >= cap.r2) continue;
+            const dist = Math.sqrt(d2);
+            const need = Math.min(cap.r - dist, opts.pushLimit);
             if (dist > 1e-4) {
-              _v1.multiplyScalar(1 / dist);
+              const inv = 1 / dist;
+              nx *= inv; ny *= inv; nz *= inv;
             } else {
-              // 退化：布正好压在胶囊轴上，径向没有方向。
-              // 取一个与轴垂直的稳定方向，否则会被判成"往下推"，布永远出不来。
-              const axis = _v3.subVectors(end, _p0);
-              if (axis.lengthSq() < 1e-9) axis.set(0, -1, 0); else axis.normalize();
-              _v1.set(0, 0, 1).cross(axis);
-              if (_v1.lengthSq() < 1e-6) _v1.set(1, 0, 0).cross(axis);
-              if (_v1.lengthSq() < 1e-6) _v1.set(1, 0, 0);
-              _v1.normalize();
+              // 退化：布正压在轴上，取与轴垂直的稳定方向，否则会被判成"往下推"而永远出不来
+              const al = Math.sqrt(cap.l2) || 1;
+              nx = cap.ey / al; ny = -cap.ex / al; nz = 0;
+              const l0 = Math.hypot(nx, ny);
+              if (l0 < 1e-4) { nx = 1; ny = 0; nz = 0; } else { nx /= l0; ny /= l0; }
             }
-            _v1.y *= opts.verticalPush;                 // 竖直分量压低：绕开而不是顶起
-            if (_v1.lengthSq() < 1e-8) _v1.set(0, -1, 0);
-            _v1.normalize();
-            p.addScaledVector(_v1, need * (1 - opts.friction));
+            ny *= opts.verticalPush;                // 竖直分量压低：绕开腿而不是被顶起
+            let L = Math.sqrt(nx * nx + ny * ny + nz * nz);
+            if (L < 1e-4) { nx = 0; ny = -1; nz = 0; L = 1; }
+            const s = need * (1 - opts.friction) / L;
+            p.x += nx * s; p.y += ny * s; p.z += nz * s;
           }
         }
       }
@@ -243,7 +251,8 @@ export function createSkirtPass() {
         bone.quaternion.premultiply(_q3.copy(pq).invert().multiply(delta).multiply(pq)).normalize();
         stats.rotations++;
         stats.maxAngleDeg = Math.max(stats.maxAngleDeg, THREE.MathUtils.radToDeg(delta.angleTo(new THREE.Quaternion())));
-        bone.updateWorldMatrix(false, true);
+        // 只刷新自己这条矩阵（父级已在上一层更新过），不要递归整棵子树
+        bone.updateWorldMatrix(true, false);
       }
     }
   }
@@ -251,7 +260,31 @@ export function createSkirtPass() {
   /* ---------- 每帧入口 ---------- */
   function update(dt, useEnabled = true) {
     if (!vrmRef || !chains.length || !enabled || !useEnabled) return 0;
-    for (const c of colliders) c.obj.updateWorldMatrix(true, false);
+
+    // 胶囊世界坐标：每帧一次，之后热循环里只有标量运算
+    capCount = 0;
+    for (const c of colliders) {
+      const obj = c.obj;
+      if (!obj?.shape) continue;
+      obj.updateWorldMatrix(true, false);
+      _p0.copy(obj.shape.offset || _zero);
+      obj.localToWorld(_p0);
+      let x1 = _p0.x, y1 = _p0.y, z1 = _p0.z;
+      if (obj.shape.tail) {
+        _p1.copy(obj.shape.tail);
+        obj.localToWorld(_p1);
+        x1 = _p1.x; y1 = _p1.y; z1 = _p1.z;
+      }
+      let cap = capsWorld[capCount];
+      if (!cap) cap = capsWorld[capCount] = {};
+      cap.x0 = _p0.x; cap.y0 = _p0.y; cap.z0 = _p0.z;
+      cap.ex = x1 - _p0.x; cap.ey = y1 - _p0.y; cap.ez = z1 - _p0.z;
+      cap.l2 = cap.ex * cap.ex + cap.ey * cap.ey + cap.ez * cap.ez;
+      cap.r = c.r;
+      cap.r2 = c.r * c.r;
+      capCount++;
+    }
+
     for (const ch of chains) {
       ch.prev[0].copy(ch.origins[0]);
       ch.origins[0].setFromMatrixPosition(ch.bones[0].matrixWorld);
