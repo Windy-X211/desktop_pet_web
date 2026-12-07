@@ -1794,11 +1794,18 @@ function peekHeadInsetM() {
   return peekInsetM();                        // out / grip / peek 与手臂用的边线同一份
 }
 
+function dbgShiftGate(reason, now, extra) {
+  if (now - (peek.gateAt || 0) < 200) return;
+  peek.gateAt = now;
+  console.log('[peek] shift-gate ' + reason + ' stage=' + peek.stage + ' positioned=' + peek.positioned + ' screen=' + peek.screen + (extra != null ? ' wait=' + extra + 'ms' : ''));
+}
+
 function peekWorldShift() {
-  if (peek.edgeLocal == null) return;
-  if (!peek.lockAt || performance.now() < peek.lockAt) return;
+  const dbgNow0 = performance.now();
+  if (peek.edgeLocal == null) { dbgShiftGate('edgeLocal-null', dbgNow0); return; }
+  if (!peek.lockAt || dbgNow0 < peek.lockAt) { dbgShiftGate('lockAt', dbgNow0, Math.round(peek.lockAt - dbgNow0)); return; }
   // 裁剪没落地之前，一步都不许往里挪 —— 否则会先有一瞬间「整只人压在窗口上」
-  if (!peek.cutOk) return;
+  if (!peek.cutOk) { dbgShiftGate('cutOk', dbgNow0); return; }
   const hd = boneScreen('head');
   if (!hd) return;
   const ppm = pxPerMeterNow() || 260;
@@ -1806,7 +1813,7 @@ function peekWorldShift() {
   const want = peek.edgeLocal + peekInward() * insetM * ppm;
   const errM = (want - hd.x) / ppm;
   const dbgNow = performance.now();
-  if (dbgNow - (peek.dbgAt || 0) > 800) { peek.dbgAt = dbgNow; console.log('[peek] shift depth=' + (Number(settings.peekDepth) || 0).toFixed(2) + ' inset=' + insetM.toFixed(3) + ' edgeLocal=' + peek.edgeLocal + ' want=' + Math.round(want) + ' hd=' + Math.round(hd.x) + ' shift=' + (peek.shift || 0).toFixed(3) + ' cutOk=' + peek.cutOk); }
+  if (dbgNow - (peek.dbgAt || 0) > 800) { peek.dbgAt = dbgNow; console.log('[peek] shift stage=' + peek.stage + ' positioned=' + peek.positioned + ' depth=' + (Number(settings.peekDepth) || 0).toFixed(2) + ' inset=' + insetM.toFixed(3) + ' edgeLocal=' + peek.edgeLocal + ' want=' + Math.round(want) + ' hd=' + Math.round(hd.x) + ' shift=' + (peek.shift || 0).toFixed(3) + ' cutOk=' + peek.cutOk); }
   // 限速：一次最多走 5mm（≈0.3 m/s），否则 0.2 米的位移两帧就冲完了，看着像瞬移
   // 屏幕边没有窗口可挪，全靠她自己在窗内走到屏外，'in' 只有 560ms，
   // 所以这条路径限速放宽到 20mm/帧（≈1.2 m/s），才来得及整个躲进去。
@@ -2042,10 +2049,13 @@ function peekStart(anchor) {
     const b0 = peekBounds();
     if (r0 && b0) peek.relY = Math.round(b0.y - r0.y);
   }
-  applyPeekPosition(420);                   // 第一步：整体退到边线外（这时屏幕上看不见人）
-  // 窗口落稳（缓动 420ms）立刻裁上，赶在她开始往里挪之前
+  // 第一步：整体退到边线外。屏边没有裁剪兜底，必须瞬时落位（ms=0），不能走 420ms 缓动，
+  // 否则姿态先摆好、身体还在原地慢慢滑出去；窗口边有裁剪遮罩，保留缓动由裁剪即时藏住。
+  applyPeekPosition(anchor.screen ? 0 : 420);
+  // 窗口落稳（缓动 420ms）立刻裁上，赶在她开始往里挪之前。
+  // 屏边是屏幕自裁、不需要 SetWindowRgn 回执，applyPeekPosition 已把 cutOk 置真，这里不能再覆盖。
   peek.shapeOn = false;
-  peek.cutOk = false;
+  if (!anchor.screen) peek.cutOk = false;
   peek.shapeDirty = true;
   peek.shapeReadyAt = performance.now() + 470;
   console.log('[peek] in side=' + anchor.side + ' screen=' + anchor.screen);
