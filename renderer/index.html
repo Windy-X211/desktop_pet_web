@@ -121,6 +121,12 @@
     #modellib h2 span { color: #6f7891; font-weight: 400; font-size: 11px; cursor: pointer; }
     #lib-dir { color: #7b84a0; font-size: 10px; line-height: 1.4; word-break: break-all; margin-bottom: 6px;
       max-height: 30px; overflow: hidden; }
+    #lib-hint {
+      margin-bottom: 6px; padding: 6px 8px; border-radius: 8px; font-size: 10.5px; line-height: 1.5;
+      color: #ffd9b0; background: rgba(255,150,60,.14); border: 1px solid rgba(255,150,60,.4);
+      word-break: break-all; white-space: pre-line;
+    }
+    #lib-hint[hidden] { display: none; }
     #lib-list {
       max-height: 260px; overflow-y: auto; display: flex; flex-direction: column; gap: 3px;
       padding: 4px; border-radius: 8px; background: rgba(255,255,255,.04);
@@ -216,6 +222,7 @@
 
   <div id="modellib">
     <h2>模型库 <span id="lib-close">关闭</span></h2>
+    <div id="lib-hint" hidden></div>
     <div id="lib-dir">—</div>
     <div id="lib-list"><div class="lib-empty">还没有选择文件夹</div></div>
     <div class="btns">

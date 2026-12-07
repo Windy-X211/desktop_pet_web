@@ -7,6 +7,8 @@ contextBridge.exposeInMainWorld('pet', {
   saveSettings: (s) => ipcRenderer.invoke('save-settings', s),
   modelLibScan: (dir) => ipcRenderer.invoke('model-lib-scan', dir),
   modelLibPick: () => ipcRenderer.invoke('model-lib-pick'),
+  modelStatus: () => ipcRenderer.invoke('model-status'),
+  onOpenModelLib: (fn) => ipcRenderer.on('open-model-lib', () => fn()),
   animLibPick: (kind) => ipcRenderer.invoke('anim-lib-pick', kind),
   userdataInfo: () => ipcRenderer.invoke('userdata-info'),
   userdataOpen: () => ipcRenderer.invoke('userdata-open'),

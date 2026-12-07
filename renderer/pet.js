@@ -3636,14 +3636,23 @@ ctxmenu.addEventListener('click', (e) => {
 /* ============================ 模型库 ============================ */
 const libListEl = document.getElementById('lib-list');
 const libDirEl = document.getElementById('lib-dir');
+const libHintEl = document.getElementById('lib-hint');
 let libLoadedOnce = false;
 
-async function openModelLib() {
+/* 顶部提示条：模型路径失效 / 托盘直接打开时给一句话交代 */
+function setLibHint(text) {
+  if (!libHintEl) return;
+  libHintEl.textContent = text || '';
+  libHintEl.hidden = !text;
+}
+
+async function openModelLib(hint, forceScan) {
   panel.classList.remove('show');   // 两个面板同一位置，别叠在一起
   animlib.classList.remove('show');
   modellib.classList.add('show');
   setIgnoreMouse(false);
-  if (!libLoadedOnce) {
+  setLibHint(hint || '');
+  if (forceScan || !libLoadedOnce) {
     libLoadedOnce = true;
     await scanLib();
   }
@@ -3730,6 +3739,13 @@ document.getElementById('lib-close').addEventListener('click', (e) => {
   e.stopPropagation();
   closeModelLib();
 });
+
+/* 托盘「模型库…」：桌宠窗口可能正藏在屏幕边上，主进程会先把它挪回可见区再通知这里 */
+if (window.pet.onOpenModelLib) {
+  window.pet.onOpenModelLib(() => {
+    openModelLib('', true);
+  });
+}
 
 document.getElementById('panel-close').addEventListener('click', (e) => {
   e.stopPropagation();
@@ -4780,6 +4796,21 @@ window.pet.onCommand(async (msg) => {
   settings = { ...DEFAULT_SETTINGS, ...(await window.pet.getSettings()) };
   wheelScale = settings.scale;
   requestAnimationFrame(loop);
+
+  /* 缓存的模型路径失效（文件被删/改名/换盘）时别去碰 404：
+     直接提示一句，并把模型库弹出来让用户当场选一个 */
+  let st = null;
+  try { st = await window.pet.modelStatus(); } catch (_) {}
+  if (st && st.missing) {
+    console.warn('MODEL MISSING', st.reason, st.model);
+    say('模型文件找不到了，请从模型库选一个', 9000);
+    await openModelLib(
+      '上次用的模型用不了了（' + st.reason + '）：' + (st.model || '（空）')
+      + '\n在下面点一个 .vrm 就能切换，或点「选择文件夹」换个目录。'
+    );
+    return;
+  }
+
   try {
     const info = await loadModel();
     console.log('MODEL READY', JSON.stringify(info));

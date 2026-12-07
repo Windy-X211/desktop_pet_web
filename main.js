@@ -116,6 +116,16 @@ const modelPath = () => {
   return m;
 };
 
+/* 缓存模型是否还在：文件被删/改名/换盘都会失效，启动时据此提示并弹模型库 */
+function modelMissingInfo() {
+  const p = modelPath();
+  let reason = '';
+  if (!p) reason = '还没有选过模型';
+  else if (!p.toLowerCase().endsWith('.vrm')) reason = '路径不是 .vrm 文件';
+  else if (!fs.existsSync(p)) reason = '文件不存在';
+  return { missing: !!reason, reason, model: p };
+}
+
 let win = null;
 let tray = null;
 let baseUrl = '';
@@ -510,11 +520,35 @@ function togglePetWindow() {
   refreshTrayMenu();
 }
 
+/* 托盘 / 启动提示共用：把桌宠叫出来，再让渲染进程打开模型库 */
+function openModelLibWindow() {
+  if (!win || win.isDestroyed()) return;
+  // 桌宠可能正走到屏幕外或贴在边上，模型库会跟着窗口跑到看不见的地方，先挪回可见区
+  try {
+    const b = win.getBounds();
+    const area = screen.getDisplayMatching(b).workArea;
+    const ix = Math.max(0, Math.min(b.x + b.width, area.x + area.width) - Math.max(b.x, area.x));
+    const iy = Math.max(0, Math.min(b.y + b.height, area.y + area.height) - Math.max(b.y, area.y));
+    if (!(ix > 0 && iy > 0)) {
+      win.setPosition(
+        Math.round(area.x + (area.width - b.width) / 2),
+        Math.round(area.y + (area.height - b.height) / 2)
+      );
+    }
+  } catch (_) {}
+  if (!win.isVisible()) win.show();
+  if (win.webContents.isLoading()) win.webContents.once('did-finish-load', () => { try { win.webContents.send('open-model-lib'); } catch (_) {} });
+  else win.webContents.send('open-model-lib');
+  refreshTrayMenu();
+}
+
 function refreshTrayMenu() {
   if (!tray) return;
   const visible = !!win && win.isVisible();
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: visible ? '隐藏桌宠' : '显示桌宠', click: togglePetWindow },
+    { type: 'separator' },
+    { label: '模型库…', click: openModelLibWindow },
     { label: '重新载入模型', click: () => { if (win) win.webContents.reload(); } },
     { type: 'separator' },
     { label: '退出', click: () => { app.quit(); } },
@@ -686,6 +720,7 @@ ipcMain.on('set-ignore-mouse', (_e, ignore) => {
 });
 
 ipcMain.handle('get-config', () => ({ model: modelPath(), scale: settings.scale }));
+ipcMain.handle('model-status', () => modelMissingInfo());
 ipcMain.handle('get-settings', () => settings);
 ipcMain.handle('save-settings', (_e, s) => {
   settings = writeSettings(s);
