@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -589,6 +590,150 @@ def _switch_model(path: str) -> dict:
     return {"ok": True, "model": p, "restarted": False, "hint": "已记到 settings.json，下次 launch 生效"}
 
 
+def _node_exe() -> str:
+    """nl2mpl / mpl2stream 都是 .mjs，需要系统 node。"""
+    import shutil
+    return shutil.which("node") or "node"
+
+
+_JOBS_FILE = _APP_DIR / "_mpl_jobs.json"
+_jobs_lock = threading.RLock()
+
+
+def _jobs_load() -> list:
+    with _jobs_lock:
+        data = _read_json(_JOBS_FILE, [])
+        return data if isinstance(data, list) else []
+
+
+def _jobs_save(jobs: list) -> None:
+    with _jobs_lock:
+        try:
+            _write_json(_JOBS_FILE, jobs[-10:])
+        except Exception as e:
+            _log("_mpl_jobs.json 写入失败: %s" % e)
+
+
+def _mpl_gen_exec(kw: dict) -> dict:
+    """真正跑 nl2mpl 的那一段（阻塞）。只在后台线程里调用。"""
+    prompt = str(kw.get("prompt") or kw.get("text") or "").strip()
+    base = str(kw.get("api") or "").strip().rstrip("/")
+    key = str(kw.get("key") or "").strip()
+    model = str(kw.get("model_name") or kw.get("model") or "").strip()
+
+    if not base:
+        api = "agent"
+    elif key:
+        api = "openai"
+    else:
+        api = "ollama"
+
+    args = [_node_exe(), str(_APP_DIR / "tools" / "nl2mpl.mjs"), prompt, "--api", api]
+    if base:
+        args += ["--base", base]
+    if key:
+        args += ["--key", key]
+    if model:
+        args += ["--model", model]
+
+    budget = max(float(kw.get("timeout") or 600), 30.0)
+    _log("mpl_gen api=%s base=%s model=%s（key 不落日志）" % (api, base or "-", model or "-"))
+    try:
+        p = subprocess.run(args, cwd=str(_APP_DIR), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=budget,
+                           creationflags=_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "api": api, "error": "mpl_gen 超时（%.0fs）：模型接口没在预算内返回" % budget}
+    except FileNotFoundError:
+        return {"ok": False, "api": api, "error": "找不到 node，mpl_gen 需要系统安装 Node.js"}
+
+    out_text = ((p.stdout or "") + (p.stderr or "")).strip()
+    saved = ""
+    for line in out_text.splitlines():
+        m = re.search(r"\[nl2mpl\] 已写入 (\S+)|\[nl2mpl\] 已保存到 (\S+)（", line)
+        if m:
+            saved = m.group(1) or m.group(2) or ""
+    res = {"ok": p.returncode == 0, "code": p.returncode, "api": api,
+           "file": saved or None, "out": out_text[-3000:]}
+    if p.returncode != 0:
+        res["error"] = out_text.splitlines()[-1] if out_text else "nl2mpl 退出码 %d" % p.returncode
+    return res
+
+
+def _mpl_gen(kw: dict) -> dict:
+    """自然语言 → MPL。模型配置：api（模型接口地址）+ key（密钥）+ model_name（模型名，必填）。
+
+    - 给了 api 和 key → 走 OpenAI 兼容网关（POST {api}/chat/completions）
+    - 只给 api 不给 key → 按本地 Ollama 处理（POST {api}/api/chat）
+    - 都不给 → agent 模式：不调模型，只回任务简报，让上层 AI 自己写脚本再 mpl_play
+    密钥只作为本次命令参数传给 nl2mpl，不写文件、不进日志、不回显。
+
+    默认异步：立刻返回 job，生成在后台线程里跑，用 mpl_gen_get 取结果
+    （模型首字可能几十秒，阻塞式返回会被插件宿主或 MCP 层的调用超时掐掉）。
+    sync=true 才退回阻塞式。
+    """
+    prompt = str(kw.get("prompt") or kw.get("text") or "").strip()
+    if not prompt:
+        return {"ok": False, "error": "mpl_gen 需要 prompt（自然语言动作描述）"}
+
+    base = str(kw.get("api") or "").strip().rstrip("/")
+    key = str(kw.get("key") or "").strip()
+    model = str(kw.get("model_name") or kw.get("model") or "").strip()
+    if key and not base:
+        return {"ok": False, "error": "给了 key 就必须同时给 api（模型接口地址，如 https://xxx/v1）"}
+    if base and not model:
+        return {"ok": False, "error": "走外部模型必须用 model_name 填模型名，没有默认值"}
+
+    if kw.get("sync"):
+        return _mpl_gen_exec(kw)
+
+    job = time.strftime("g%Y%m%d-%H%M%S") + "-" + os.urandom(2).hex()
+    rec = {"job": job, "state": "running", "prompt": prompt,
+           "api": base or "agent", "model": model or None,
+           "started": time.strftime("%H:%M:%S"), "finished": None, "result": None}
+    jobs = _jobs_load()
+    jobs.append(rec)
+    _jobs_save(jobs)
+
+    def _work():
+        res = _mpl_gen_exec(kw)
+        cur = _jobs_load()
+        for r in cur:
+            if r.get("job") == job:
+                r["state"] = "done" if res.get("ok") else "error"
+                r["finished"] = time.strftime("%H:%M:%S")
+                r["result"] = res
+        _jobs_save(cur)
+
+    threading.Thread(target=_work, name="mpl_gen_" + job, daemon=False).start()
+    return {"ok": True, "job": job, "state": "running",
+            "hint": "已开始生成，用 {\"action\":\"mpl_gen_get\",\"job\":\"%s\"} 取结果（running 就隔几秒再查）" % job}
+
+
+def _mpl_gen_get(kw: dict) -> dict:
+    """查 mpl_gen 的后台结果。job 省略则取最后一条。"""
+    jobs = _jobs_load()
+    if not jobs:
+        return {"ok": False, "error": "还没有 mpl_gen 任务，先调 mpl_gen"}
+    job = str(kw.get("job") or "").strip()
+    if job:
+        hit = [r for r in jobs if r.get("job") == job]
+        if not hit:
+            return {"ok": False, "error": "没有这个 job：%s" % job,
+                    "recent": [r.get("job") for r in jobs[-5:]]}
+        cur = hit[0]
+    else:
+        cur = jobs[-1]
+    res = cur.get("result") or {}
+    out = {"ok": True, "job": cur.get("job"), "state": cur.get("state"),
+           "api": cur.get("api"), "model": cur.get("model"),
+           "started": cur.get("started"), "finished": cur.get("finished")}
+    if res:
+        out.update({k: v for k, v in res.items() if k in ("file", "code", "error", "out")})
+        out["gen_ok"] = bool(res.get("ok"))
+    return out
+
+
 # ------------------------------------------------------------------
 # action 派发
 # ------------------------------------------------------------------
@@ -748,6 +893,11 @@ def _dispatch(action: str, kw: dict) -> dict:
     if action == "trace_get":
         return _call("trace.get", timeout=timeout, n=int(kw.get("n") or 200))
 
+    if action == "mpl_gen":
+        return _mpl_gen(kw)
+    if action == "mpl_gen_get":
+        return _mpl_gen_get(kw)
+
     if action == "mpl_play":
         src = kw.get("mpl")
         if src is None:
@@ -776,6 +926,9 @@ def _dispatch(action: str, kw: dict) -> dict:
 def run(**kwargs):
     action = str(kwargs.get("action") or "status").strip()
     try:
+        # mpl_gen 要起后台线程、可能要跑几分钟，不能占着全局锁，否则会连带卡死其它动作
+        if action in ("mpl_gen", "mpl_gen_get"):
+            return _compact(_dispatch(action, kwargs))
         with _lock:
             return _compact(_dispatch(action, kwargs))
     except Exception as e:
