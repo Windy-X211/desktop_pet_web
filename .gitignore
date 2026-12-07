@@ -10,6 +10,7 @@ userdata/
 *.log
 *.log.*
 _runtime.json
+_mpl_jobs.json
 
 .pytest_cache/
 # 编译产物（main.js 首次运行会用 csc 自动编译）
