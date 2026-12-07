@@ -30,6 +30,16 @@ description: |
   11. raw：直接透传任意桌宠协议命令，参数用 args 传（调试用）
   12. mpl_play：把一段 **MPL 语义脚本** 直接编译成流式动画并播放（下面详述）。
       mpl 传 MPL 源码文本；dry=true 只校验不播放；save="mpl/x.mpl" 会把脚本存到项目里（默认存临时文件，不保留）。
+  13. mpl_gen：自然语言 → MPL 脚本（调用 tools/nl2mpl.mjs，生成后自行校验，通过才落盘）。
+      模型参数：api（模型接口地址，OpenAI 兼容网关填 https://xxx/v1）+ key（密钥）+ model_name（模型名）。
+      model 没有默认值，走外部模型必须自己填；key 只在网关模式需要，本地 Ollama 不填。
+      给了 api 和 key → 走网关；只给 api → 当本地 Ollama；都不给 → agent 模式只回任务简报。
+      密钥只用于本次命令，不写 settings.json / config.json，也不回显。
+      **默认异步**：立即返回 job，不等模型出完；随后用 mpl_gen_get 轮询结果（running 就隔几秒再查）。
+      sync=true 才阻塞到出结果（不建议，插件宿主/MCP 层可能把长调用判成超时）。
+      返回 file（落盘的 .mpl 路径）；要播放再调 mpl_play 或 anim_play(source=mpl) 即可。
+  14. mpl_gen_get：查 mpl_gen 的后台任务结果。job 省略取最后一条；返回 state（running/done/error）
+      + file + out（nl2mpl 原文）。生成失败时 out 里有编译器报错或接口报错原文。
 
   【MPL 是什么】
   MPL = Motion Pose Language，一套只描述"姿势 + 时间轴"的极简语义脚本，由插件内的编译器
@@ -149,6 +159,8 @@ parameters:
       - "trace_start"
       - "trace_get"
       - "mpl_play"
+      - "mpl_gen"
+      - "mpl_gen_get"
       - "raw"
 
   - name: "force"
@@ -288,6 +300,31 @@ parameters:
     type: string
     required: false
     description: "mpl_play 专用：把脚本另存一份（绝对路径，如 E:\\appdata\\desktop_pet_web\\mpl\\wave.mpl）。省略则用临时文件，播完即丢"
+
+  - name: "prompt"
+    type: string
+    required: false
+    description: "mpl_gen 专用：自然语言动作描述，如\"做一个挥手打招呼的三秒动画\""
+  - name: "api"
+    type: string
+    required: false
+    description: "mpl_gen 专用：模型接口地址（OpenAI 兼容网关填到 /v1，本地 Ollama 填 http://127.0.0.1:11434）。省略则走 agent 模式，不调模型"
+  - name: "key"
+    type: string
+    required: false
+    description: "mpl_gen 专用：接口密钥。只在本次命令里用，不落盘、不回显；本地 Ollama 不用填"
+  - name: "model_name"
+    type: string
+    required: false
+    description: "mpl_gen 专用：模型名，没有默认值。走外部模型时必填（如 gpt-4o-mini / qwen2.5:7b）。不要和 action=model 的 .vrm 路径参数混用"
+  - name: "job"
+    type: string
+    required: false
+    description: "mpl_gen_get 专用：mpl_gen 返回的 job 号。省略则取最近一条"
+  - name: "sync"
+    type: boolean
+    required: false
+    description: "mpl_gen 专用：true=阻塞等生成完（容易被调用方超时掐断，默认 false 走后台任务）"
 
   - name: "cmd"
     type: string
