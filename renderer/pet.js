@@ -3508,8 +3508,8 @@ window.addEventListener('mousedown', (e) => {
   // 菜单 / 模型库 / 动画库 / 设置面板上的点击只交给它们自己，不进入拖拽
   if (e.target.closest('#ctxmenu, #modellib, #animlib, #panel')) return;
   if (ctxmenu.classList.contains('show')) { closeCtx(); return; }
-  if (modellib.classList.contains('show')) { closeModelLib(); return; }
-  if (animlib.classList.contains('show')) { closeAnimLib(); return; }
+  // 模型库/动画库点模型不关：库关不关由它自己的「关闭」决定，
+  // 否则想边看库边捏模型（拖动/摸头）就做不到
   if (e.button === 1) {
     // 中键：自由旋转模型视角（不移动窗口）
     e.preventDefault();
@@ -3826,6 +3826,7 @@ if (window.pet.onOpenModelLib) {
 document.getElementById('panel-close').addEventListener('click', (e) => {
   e.stopPropagation();
   panel.classList.remove('show');
+  markOverlayChanged();   // 面板没了：这块该穿透就穿透
 });
 
 window.addEventListener('keydown', (e) => {
@@ -4223,8 +4224,15 @@ async function openAnimLib(mx, my) {
   const pos = pickAnimPos(anchor.x, anchor.y, rect.width, rect.height, cov);
   await refreshUiEnv();   // 窗口被走到屏幕边上时，动画库同样不能挂到屏幕外
   const lim = visibleLimit();
-  animlib.style.left = Math.round(clamp(pos.x, lim.l, Math.max(lim.l, lim.r - rect.width))) + 'px';
-  animlib.style.top = Math.round(clamp(pos.y, lim.t, Math.max(lim.t, lim.b - rect.height))) + 'px';
+  if (animlib.dataset.moved === '1') {
+    // 用户自己拖过位置了：尊重它，只保证还在窗口里（别再按模型位置重算）
+    const keep = clampPanelPos(animlib, parseFloat(animlib.style.left) || 0, parseFloat(animlib.style.top) || 0);
+    animlib.style.left = Math.round(keep.l) + 'px';
+    animlib.style.top = Math.round(keep.t) + 'px';
+  } else {
+    animlib.style.left = Math.round(clamp(pos.x, lim.l, Math.max(lim.l, lim.r - rect.width))) + 'px';
+    animlib.style.top = Math.round(clamp(pos.y, lim.t, Math.max(lim.t, lim.b - rect.height))) + 'px';
+  }
   animlib.style.visibility = '';
   markOverlayChanged();   // 库已经摆好位置：光标若正落在它身上，立刻接管这一块
 
@@ -4896,6 +4904,51 @@ window.pet.onCommand(async (msg) => {
     say('模型加载失败：' + (e && e.message), 6000);
   }
 })();
+
+/* ---------------- 面板拖动 ----------------
+ * 三个面板（设置 / 模型库 / 动画库）都能按住标题栏拖到别处：
+ * 位置只在本窗口内（窗口是固定大小的，拖出去就等于点不到）。 */
+let panelDrag = null;
+
+function clampPanelPos(el, l, t) {
+  const w = el.offsetWidth || 0, h = el.offsetHeight || 0;
+  return {
+    l: clamp(l, 0, Math.max(0, window.innerWidth - w)),
+    t: clamp(t, 0, Math.max(0, window.innerHeight - h))
+  };
+}
+
+function makePanelDraggable(el) {
+  const header = el.querySelector('h1, h2');
+  if (!header) return;
+  header.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    // 标题右边的「关闭」等控件不算把手
+    if (e.target.closest('span, button, input, a')) return;
+    const r = el.getBoundingClientRect();
+    el.style.right = 'auto';   // 默认是 right 定位，不归零的话光改 left 会被 right 压住
+    el.style.left = Math.round(r.left) + 'px';
+    el.style.top = Math.round(r.top) + 'px';
+    el.dataset.moved = '1';
+    panelDrag = { el, dx: e.clientX - r.left, dy: e.clientY - r.top };
+    pointerDown = true;        // 拖动期间保持接管，光标蹭出面板也不断
+    e.preventDefault();
+    e.stopPropagation();       // 别让全局那份当成拖模型
+  });
+}
+
+window.addEventListener('mousemove', (e) => {
+  if (!panelDrag) return;
+  const p = clampPanelPos(panelDrag.el, e.clientX - panelDrag.dx, e.clientY - panelDrag.dy);
+  panelDrag.el.style.left = Math.round(p.l) + 'px';
+  panelDrag.el.style.top = Math.round(p.t) + 'px';
+});
+
+window.addEventListener('mouseup', () => { panelDrag = null; });
+
+makePanelDraggable(panel);
+makePanelDraggable(modellib);
+makePanelDraggable(animlib);
 
 
 
