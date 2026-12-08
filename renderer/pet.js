@@ -5,6 +5,7 @@ import { VRMAnimationLoaderPlugin, createVRMAnimationClip } from '@pixiv/three-v
 import { restInfoFromVrm, createRetargeter } from './retarget.js';
 import { createMotionLayer } from './motion_layer.js';
 import { createHandFollow, solveArm } from './hand_follow.js';
+import { createHandPull } from './hand_pull.js';
 import { createFootFollow } from './foot_follow.js';
 import { calibrateColliders, summarizeCalibration } from './collider_calib.js';
 import { createSkirtPass } from './skirt_pass.js';
@@ -20,6 +21,8 @@ const motionLayer = createMotionLayer();
 
 /* 手部跟随光标：光标靠近手掌时，最近的那只手跟过去（见 hand_follow.js） */
 const handFollow = createHandFollow();
+/* 被拉走：手顶到横向极限后光标继续外推，人被拽着走（见 hand_pull.js） */
+const handPull = createHandPull();
 /* 脚部跟随光标：同一套思路，但按髋/膝/踝的生理限位夹取（见 foot_follow.js） */
 const footFollow = createFootFollow();
 /* 裙摆解算：接管裙链的积分与碰撞，见 skirt_pass.js */
@@ -121,6 +124,7 @@ const DEFAULT_SETTINGS = {
   alwaysOnTop: true,
   followMouse: true,
   handFollow: true,
+  pullByHand: true,   // 手被拉到极限继续外推时，拽着模型走
   footFollow: true,
   walk: true,
   motionLayer: true,
@@ -790,6 +794,32 @@ function walkMaxOffset() {
   return Math.max(0.12, halfPx / pxPerMeter());
 }
 
+/* 窗口在自己这一侧还能挪多少像素（被拉走用）：到边就返回 0 → 上层切「死顶」姿态。
+ * 用最近一次 bounds/工作区缓存，125ms 一刷；真正的钳制在主进程里再做一次。 */
+function pullWinRoom() {
+  const b = seat.bounds, area = seat.area;
+  if (!b || !area) return null;
+  return (handPull.dir || 1) > 0
+    ? Math.max(0, (area.x + area.width) - (b.x + b.width))
+    : Math.max(0, b.x - area.x);
+}
+
+/* 模型在窗口内的横向像素范围（拉拽夹「窗内位移」用）。
+ * 只按手掌夹会出事：手不是身上最外侧的点，拉反方向时身体会被推出窗口 ——
+ * 透明窗外面不画东西，看着就是「模型突然没了」。 */
+const PULL_EXTENT_BONES = ['head', 'chest', 'spine', 'hips', 'leftHand', 'rightHand',
+  'leftFoot', 'rightFoot', 'leftShoulder', 'rightShoulder'];
+function modelExtentPx() {
+  let min = Infinity, max = -Infinity;
+  for (const k of PULL_EXTENT_BONES) {
+    const p = boneScreen(k);
+    if (!p) continue;
+    if (p.x < min) min = p.x;
+    if (p.x > max) max = p.x;
+  }
+  return min < max ? { min, max } : null;
+}
+
 async function startWalk(dir, meters) {
   if (seat.mode || peek.on) return null;
   if (!state.ready) return null;
@@ -832,7 +862,10 @@ function applyWalkOffset() {
     peek.shift *= 0.88;
     if (Math.abs(peek.shift) < 0.002) peek.shift = 0;
   }
-  vrm.scene.position.x = walk.offset + (peek.on ? (peek.shift || 0) : 0);
+  // 被拉走的窗内位移单算一条：它和自动漫步互斥（拉拽期间 updateWalk 停手），
+  // 但松手后模型要留在被拉到的地方，所以不能并进 walk.offset。
+  vrm.scene.position.x = walk.offset + (Number.isFinite(handPull.shift) ? handPull.shift : 0)
+    + (peek.on ? (peek.shift || 0) : 0);
 }
 
 function updateWalk(dt) {
@@ -859,7 +892,7 @@ function updateWalk(dt) {
   }
 
   if (settings.walk === false || walk.enabled === false) return;
-  if (seat.mode || peek.on || animActive()) return;   // 坐着 / 贴着边 / 播主动画时不迈步
+  if (seat.mode || peek.on || animActive() || handPull.active) return;   // 坐着 / 贴着边 / 播主动画 / 正被拉时不迈步
   if (!state.ready || dragging || panelOpen()) return;
   walk.nextAt -= dt;
   if (walk.nextAt <= 0) {
@@ -2321,8 +2354,8 @@ function updateSeat(dt, now) {
   if (!on) return;
 
   if (now >= seat.nextScanAt) {
-    // 坐着的时候要跟着窗口走，扫描频率提到 ~14Hz；拖拽 15Hz；平时 8Hz
-    seat.nextScanAt = now + (seat.mode ? 200 : dragging ? 66 : 125);   // 坐着时矩形靠推送，这里只刷 bounds/area
+    // 坐着的时候要跟着窗口走，扫描频率提到 ~14Hz；拖拽/被拉走 15Hz；平时 8Hz
+    seat.nextScanAt = now + (seat.mode ? 200 : (dragging || handPull.active) ? 66 : 125);   // 坐着时矩形靠推送，这里只刷 bounds/area
     refreshSeatGeom();
   }
   // 一条矩形都拿不到，八成是枚举器没起来（脚本编码坏了会直接退出）
@@ -2611,6 +2644,71 @@ function composeLife(dt) {
     armSwing.right += pp.armSwing * peek.w;
     armRaise.left += pp.armRaise.left * peek.w;
     armRaise.right += pp.armRaise.right * peek.w;
+  }
+
+  /* 10) 被拉走：手顶到横向极限后光标继续外推，人被拽着走（手部 IK 在之后覆盖，不打架）
+   *    drag   —— 身体顺着力倒，腿被拖着踉跄走，步态相位由位移米数推
+   *    resist —— 反向倾身、前腿屈后腿蹬，轻微挣扎
+   *    max    —— 窗口也贴到屏幕边，挣扎幅度加大 */
+  const pullW = handPull.w;
+  if (pullW > 0.001) {
+    const pdir = handPull.dir;
+    const pStage = handPull.stage;
+    const resisted = pStage === 'resist' || pStage === 'max';
+    const strain = clamp((handPull.resistT || 0) / 0.5, 0, 1);
+    const jitter = Math.sin(base.t * 9.3) * (pStage === 'max' ? 1.0 : 0.55) * strain;
+
+    if (!resisted) {
+      // 顺着力倒：Z 轴负值往 +X 倒，所以往右拉（dir=+1）取负
+      const lean = -pdir * (6 + 7 * clamp(handPull.travel / 0.5, 0, 1));
+      add('hips', 0, 0, lean * 0.18, pullW);
+      add('spine', 3, 0, lean * 0.50, pullW);
+      add('chest', 1.5, 0, lean * 0.34, pullW);
+      add('upperChest', 0, 0, lean * 0.22, pullW);
+      add('neck', -1, 0, -lean * 0.30, pullW);
+      add('head', -2, 0, -lean * 0.20, pullW);
+
+      // 被动拖行：步幅比走路小得多，摆动腿只是被带起来，不是主动迈
+      const ph = handPull.travel / 0.5;
+      const wave = (u) => Math.sin(u * Math.PI * 2);
+      const aL = -wave(ph) * 11;
+      const aR = -wave(ph + 0.5) * 11;
+      const liftL = Math.max(0, wave(ph)) * 16;
+      const liftR = Math.max(0, wave(ph + 0.5)) * 16;
+      add('leftUpperLeg', aL, 0, 0, pullW);
+      add('rightUpperLeg', aR, 0, 0, pullW);
+      add('leftLowerLeg', liftL, 0, 0, pullW);
+      add('rightLowerLeg', liftR, 0, 0, pullW);
+      add('leftFoot', -aL * 0.8 - liftL * 0.25, 0, 0, pullW);
+      add('rightFoot', -aR * 0.8 - liftR * 0.25, 0, 0, pullW);
+    } else {
+      // 反向抵抗：往后坐，前腿屈、后腿蹬直撑地
+      const lean = pdir * (8 + 6 * strain);
+      add('hips', 0, 0, lean * 0.10, pullW);
+      add('spine', -2, 0, lean * 0.45, pullW);
+      add('chest', -1.5, 0, lean * 0.32, pullW);
+      add('upperChest', 0, 0, lean * 0.20, pullW);
+      add('neck', 2, 0, -lean * 0.25, pullW);
+      add('head', 3, 0, -lean * 0.18, pullW);
+
+      const near = handPull.side === 'right' ? 'right' : 'left';
+      const far = near === 'right' ? 'left' : 'right';
+      add(near + 'UpperLeg', -15, 0, 0, pullW);   // 被拉那只手同侧的腿在前
+      add(near + 'LowerLeg', 24, 0, 0, pullW);
+      add(near + 'Foot', 12, 0, 0, pullW);
+      add(far + 'UpperLeg', 16, 0, 0, pullW);     // 另一条腿往后蹬直
+      add(far + 'LowerLeg', 6, 0, 0, pullW);
+      add(far + 'Foot', -16, 0, 0, pullW);
+
+      // 顶不住的那点抖：上身和撑地的后脚同时
+      add('spine', 0, 0, jitter * 0.6, pullW);
+      add('chest', 0, 0, jitter * 0.35, pullW);
+      add(far + 'Foot', 0, 0, jitter * 0.8, pullW);
+
+      // 空着的那只手往后甩，撑平衡
+      armSwing[far] += -pdir * 14 * pullW;
+      armRaise[far] += 16 * pullW;
+    }
   }
 
   return lifeObj;
@@ -3121,6 +3219,7 @@ async function loadModel() {
   buildSelfMatch();
   motionLayer.reset();
   handFollow.reset();
+  handPull.reset();
   footFollow.reset();
   try { anim.cache.clear(); } catch (_) {}
 
@@ -3297,7 +3396,7 @@ function loop(now) {
     const seated = seat.mode === 'window' || seat.mode === 'taskbar';
     if (!seated) {
       // 脚部跟随：腿 IK + 重心平衡，排在手部跟随之前 —— 平衡会动肩，先动肩再由手臂 IK 对准光标。
-      // 走路/藏身/挂边时腿的姿态由步态或片子接管，这里停手，免得两套角度打架。
+      // 走路/藏身/挂边/被拉走时腿的姿态由步态接管，这里停手，免得两套角度打架。
       footFollow.apply(dt, {
         enabled: settings.footFollow !== false,
         vrm,
@@ -3308,19 +3407,44 @@ function loop(now) {
         blocked: dragging || orbiting || panelOpen()
           || walk.on || walk.fade > 0.02
           || seat.mode === 'edgeL' || seat.mode === 'edgeR'
-          || peek.on || animActive(),
+          || peek.on || animActive() || handPull.active,
         seated: false,
         rawBones: false
       });
-      handFollow.apply(dt, {
+      const hf = handFollow.apply(dt, {
         enabled: settings.handFollow !== false,
         vrm,
         nodes: NORM,
         camera,
         pointer: hoverPoint,
         pointerWorld: hoverPoint.inside ? pointerWorld : null,
-        blocked: dragging || orbiting || panelOpen() || animActive()
+        blocked: dragging || orbiting || panelOpen() || animActive(),
+        // 拉拽期间必须锁死这只手：窗口在动，光标的位置一直在变，按普通释放圈会中途脱锁
+        pullLock: handPull.active ? handPull.side : null,
+        // 手臂保持水平：拉拽权重直接进 IK 目标（松开时光标回跟）
+        levelW: handPull.armW,
+        levelDir: handPull.dir
       });
+      // 被拉走：手顶到横向极限后光标继续外推 → 先在窗内被拽着走，顶到窗边再挪窗口
+      const wasPulling = handPull.active;
+      const ppmNow = pxPerMeter();
+      handPull.update(dt, {
+        enabled: settings.handFollow !== false && settings.pullByHand !== false
+          && !seated && !peek.on && !seat.mode && !animActive() && !panelOpen() && !orbiting,
+        info: hf,
+        cursor: (hoverPoint.inside || handPull.active) ? hoverPoint : null,
+        cursorGX: hoverPoint.gx,
+        ppm: ppmNow,
+        innerW: window.innerWidth,
+        reservePx: Math.max(170, 0.55 * ppmNow),
+        extentPx: modelExtentPx(),
+        bodyPx: (boneScreen('hips') || {}).x,
+        winRoomPx: pullWinRoom(),
+        moveWindow: (dx) => { try { window.pet.pullMove(dx); } catch (_) {} }
+      });
+      if (handPull.active && !wasPulling) stopWalk();
+      // 拉拽一旦成立就接手所有位移：把可能还挂着的窗口拖拽掐掉，免得两边同时推
+      if (handPull.active && dragging) { dragging = false; lastScreen = null; }
     }
     // 藏身抓边：两只手直接 IK 到边线上（必须压在 handFollow 之后、vrm.update 之前）
     if (peek.on && peek.gripW > 0.02) peekArms(peek.gripW);
@@ -3361,6 +3485,8 @@ function loop(now) {
         seated: true,
         lying: seat.lying === true
       });
+      // 坐下/躺下不会有拉拽：这里显式关掉，让姿态权重退干净，别把站立时的拉拽姿势留在身上
+      handPull.update(dt, { enabled: false });
     }
     // 补充层必须压在流式覆盖之后：那里会把 applyLife 写的视线整个盖掉
     motionLayer.apply(dt, {
@@ -3441,7 +3567,7 @@ function loop(now) {
     const overlayHit = overlayHitAt(x, y);
     document.body.style.cursor = overlayHit ? 'default' : (clickable ? 'grab' : 'default');
     // pointerDown：按下期间不许松手，否则滑杆拖到边缘一出去就断
-    const capture = clickable || overlayHit || pointerDown;
+    const capture = clickable || overlayHit || pointerDown || handPull.active;
     // dirty = 浮层关掉 / 松手之后强制补发一次：这时两侧状态可能已经失步，
     // 只靠「状态发生变化」永远补不回来
     sendCapture(capture);
@@ -3495,11 +3621,15 @@ window.pet.onHoverPoint((p) => {
   hoverPoint.x = p.x;
   hoverPoint.y = p.y;
   hoverPoint.inside = !!p.inside;
-  if (p.inside) updatePointerWorld(p.x, p.y);
+  // 屏幕坐标（拉拽算位移用：窗口自己一动，局部坐标就整体跳，不能拿来当位移零点）
+  hoverPoint.gx = typeof p.gx === 'number' ? p.gx : null;
+  // 被拉走时光标可能被手「带」到窗口外一点：这时也要更新世界点，
+  // 否则手掌的目标点会停在旧位置，残差算出来是错的
+  if (p.inside || handPull.active) updatePointerWorld(p.x, p.y);
   // 只有这里知道「光标已经出了窗口」。离开时不主动放行，主进程会一直停在 CLICKABLE，
   // 之后再从透明角落进来就得等两帧才能纠正 —— 当场放掉。
-  // 拖拽/旋转/按住鼠标期间绝不能放行：一旦切成穿透，后续 mousemove/mouseup 就收不到。
-  if (!p.inside && !dragging && !orbiting && !pointerDown && lastCaptureSent !== false) {
+  // 拖拽/旋转/按住鼠标/被拉走期间绝不能放行：一旦切成穿透，后续 mousemove/mouseup 就收不到。
+  if (!p.inside && !dragging && !orbiting && !pointerDown && !handPull.active && lastCaptureSent !== false) {
     hovering = false;
     hitPending = 0;
     sendCapture(false);
@@ -3562,8 +3692,8 @@ function updatePointerWorld(clientX, clientY) {
   const denom = dir.dot(fwd);
   const t = Math.abs(denom) > 1e-3 ? camTarget.clone().sub(camera.position).dot(fwd) / denom : 5;
   pointerWorld.copy(camera.position).add(dir.multiplyScalar(Math.max(0.2, t)));
-  // 模型在窗口内平移过，换算成「模型局部」坐标，热区/撸头/视线才对得上
-  pointerWorld.x -= walk.offset;
+  // 这里必须是世界坐标：拉手/踩脚/撸头的消费方都会自己 worldToLocal。
+  // 以前按 walk.offset 再减一次是重复补偿（漫步时会偏半个身位），拉拽位移更是完全没算。
   lastPointerAt = performance.now();
 }
 
@@ -3614,6 +3744,10 @@ window.addEventListener('mousedown', (e) => {
   if (e.button !== 0) return;
   updatePointerWorld(e.clientX, e.clientY);
   if (!hovering && !panelOpen()) return;
+  /* 正在被拉走：左键不接拖窗。
+   * 拉拽是「光标顶到极限还在推」触发的，不需要按键；这时候再按下多半是想加速拽，
+   * 若照旧进拖窗链路，窗口会被两套位移同时推，手感直接翻倍。 */
+  if (handPull.active) { lastScreen = null; return; }
   // 被抓住就停下脚步
   stopWalk();
   if (seat.mode) seatStand('drag');   // 坐着的状态一拖就下来，别拖着坐姿跑
@@ -3961,6 +4095,7 @@ const ui = {
   top: document.getElementById('s-top'),
   follow: document.getElementById('s-follow'),
   hand: document.getElementById('s-handfollow'),
+  pull: document.getElementById('s-pullbyhand'),
   foot: document.getElementById('s-footfollow'),
   walk: document.getElementById('s-walk'),
   sit: document.getElementById('s-sit'),
@@ -4031,11 +4166,14 @@ function syncUi() {
   ui.top.checked = settings.alwaysOnTop;
   ui.follow.checked = settings.followMouse;
   if (ui.hand) ui.hand.checked = settings.handFollow !== false;
+  if (ui.pull) ui.pull.checked = settings.pullByHand !== false;
+  syncPullRow();
   if (ui.foot) ui.foot.checked = settings.footFollow !== false;
   if (ui.walk) ui.walk.checked = settings.walk !== false;
   if (ui.sit) ui.sit.checked = settings.windowSit !== false;
   if (ui.hang) ui.hang.checked = settings.edgeHang !== false;
   if (ui.lie) ui.lie.checked = settings.lieWhileSit === true;
+  syncLieRow();
   if (ui.peek) ui.peek.checked = settings.peekEdges !== false;
   ui.model.value = settings.model || '';
   refreshUserData();
@@ -4063,11 +4201,34 @@ ui.fps.addEventListener('input', () => {
   labels.fps.textContent = String(settings.fpsLimit);
 });
 
+/* 从属选项（缩进的子项）：上游没勾就整行置灰、不可点（缩进见 .row.sub） */
+function syncSubRow(rowId, on) {
+  const row = document.getElementById(rowId);
+  if (row) row.classList.toggle('off', !on);
+}
+function syncPullRow() {
+  const on = ui.hand ? ui.hand.checked : settings.handFollow !== false;
+  syncSubRow('row-pullbyhand', on);
+  if (ui.pull) ui.pull.tabIndex = on ? 0 : -1;
+}
+function syncLieRow() {
+  const on = ui.sit ? ui.sit.checked : settings.windowSit !== false;
+  syncSubRow('row-lie', on);
+  if (ui.lie) ui.lie.tabIndex = on ? 0 : -1;
+}
+if (ui.hand) ui.hand.addEventListener('change', () => {
+  syncPullRow();
+  // 关掉上游就顺手把拉拽状态清干净，别留着那截窗内位移
+  if (!ui.hand.checked) handPull.reset();
+});
+if (ui.sit) ui.sit.addEventListener('change', syncLieRow);
+
 document.getElementById('b-apply').addEventListener('click', async () => {
   settings.scale = wheelScale;
   settings.alwaysOnTop = ui.top.checked;
   settings.followMouse = ui.follow.checked;
   settings.handFollow = ui.hand ? ui.hand.checked : settings.handFollow;
+  if (ui.pull) settings.pullByHand = ui.pull.checked;
   settings.footFollow = ui.foot ? ui.foot.checked : settings.footFollow;
   settings.walk = ui.walk ? ui.walk.checked : settings.walk;
   if (ui.sit) settings.windowSit = ui.sit.checked;
@@ -4840,8 +5001,12 @@ window.pet.onCommand(async (msg) => {
         });
       }
 
+      /* 脚部跟随诊断：只读，打印吸附侧 / 目标 / 夹取点 / 实际脚位 */
+      case 'foot.debug':
+        return reply(true, footFollow.debug());
+
       case 'view.get':
-        return reply(true, { sceneYaw: vrm ? +vrm.scene.rotation.y.toFixed(3) : null, orbitYaw: +orbit.yawDeg.toFixed(2), orbitPitch: +orbit.pitchDeg.toFixed(2), zoom: +zoomScale.toFixed(2), facing: +facing.cur.toFixed(3), walking: walk.on, dir: walk.dir, dist: +walk.dist.toFixed(3), meters: walk.meters, stride: +walk.stride.toFixed(3), phase: +walk.phase.toFixed(2), pxPerMeter: +pxPerMeter().toFixed(1), fade: +walk.fade.toFixed(2), offset: +walk.offset.toFixed(3), look: [+lookSm.yaw.toFixed(2), +lookSm.pitch.toFixed(2)], legX: NORM.get('leftUpperLeg') ? +(NORM.get('leftUpperLeg').rotation.x * 180 / Math.PI).toFixed(1) : null });
+        return reply(true, { sceneYaw: vrm ? +vrm.scene.rotation.y.toFixed(3) : null, orbitYaw: +orbit.yawDeg.toFixed(2), orbitPitch: +orbit.pitchDeg.toFixed(2), zoom: +zoomScale.toFixed(2), facing: +facing.cur.toFixed(3), walking: walk.on, dir: walk.dir, dist: +walk.dist.toFixed(3), meters: walk.meters, stride: +walk.stride.toFixed(3), phase: +walk.phase.toFixed(2), pxPerMeter: +pxPerMeter().toFixed(1), fade: +walk.fade.toFixed(2), offset: +walk.offset.toFixed(3), look: [+lookSm.yaw.toFixed(2), +lookSm.pitch.toFixed(2)], legX: NORM.get('leftUpperLeg') ? +(NORM.get('leftUpperLeg').rotation.x * 180 / Math.PI).toFixed(1) : null, pull: { on: handPull.active, w: +handPull.w.toFixed(2), armW: +handPull.armW.toFixed(2), cool: +handPull.cool.toFixed(2), dir: handPull.dir, stage: handPull.stage, shift: +handPull.shift.toFixed(3), travel: +handPull.travel.toFixed(3) } });
 
       case 'view.reset':
         resetView();
@@ -4943,6 +5108,7 @@ window.pet.onCommand(async (msg) => {
           alwaysOnTop: !!(patch.alwaysOnTop ?? settings.alwaysOnTop),
           followMouse: !!(patch.followMouse ?? settings.followMouse),
           handFollow: !!(patch.handFollow ?? settings.handFollow),
+          pullByHand: !!(patch.pullByHand ?? settings.pullByHand),
           footFollow: !!(patch.footFollow ?? settings.footFollow),
           walk: !!(patch.walk ?? settings.walk),
           windowSit: !!(patch.windowSit ?? settings.windowSit),

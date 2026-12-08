@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('pet', {
   reportHit: (capture) => ipcRenderer.send('hover-hit', capture),
   onHoverPoint: (fn) => ipcRenderer.on('hover-point', (_e, p) => fn(p)),
   dragWindow: (dx, dy) => ipcRenderer.send('drag-window', { dx, dy }),
+  pullMove: (dx) => ipcRenderer.send('pull-move', dx),
   walk: (dir, pixels, speed) => ipcRenderer.invoke('walk-start', { dir, pixels, speed }),
   walkBegin: (dir, meters) => ipcRenderer.invoke('walk-begin', { dir, meters }),
   walkMove: (x) => ipcRenderer.send('walk-move', x),

@@ -542,6 +542,22 @@ function applyGrip(grip, weight) {
   }
 }
 
+/* 把手掌当前的屏幕像素坐标带回给上层：拉拽判定只看「光标比手掌领先多少像素」，
+ * 世界/模型局部/窗口偏移之间来回换算太容易算错（scene.position.x 会被重复扣一次），
+ * 直接用投影后的像素，换缩放、换窗口位置都不会失真。 */
+function info(side, nodes, camera, weight) {
+  const out = { side: side || null, weight: weight || 0, hand: null };
+  if (!side || !nodes || !camera) return out;
+  const handNode = nodes.get(side + 'Hand');
+  if (!handNode) return out;
+  handNode.getWorldPosition(_v1).project(camera);
+  out.hand = {
+    x: (_v1.x * 0.5 + 0.5) * window.innerWidth,
+    y: (-_v1.y * 0.5 + 0.5) * window.innerHeight
+  };
+  return out;
+}
+
 export function createHandFollow() {
   const w = { left: 0, right: 0 };
   const target = new THREE.Vector3();
@@ -581,20 +597,24 @@ export function createHandFollow() {
     gripOn.right = false;
   }
 
-  /* ctx: { enabled, vrm, nodes, camera, pointer:{x,y,inside}, pointerWorld, blocked } */
+  /* ctx: { enabled, vrm, nodes, camera, pointer:{x,y,inside}, pointerWorld, blocked,
+   *        lying, pullLock } */
   function apply(dt, ctx) {
-    const { enabled, vrm, nodes, camera, pointer, pointerWorld, blocked, lying } = ctx;
+    const { enabled, vrm, nodes, camera, pointer, pointerWorld, blocked, lying, pullLock } = ctx;
     /* 坐姿与站姿同一套跟法：位置盒 + computeTarget + 站立扭转限位。
      * 只有「坐久了躺下」才走身体坐标那套（lying 由 pet.js 传 seat.lying），
      * 因为躺姿里模型局部 +Z 已经不是「前」了，位置盒会把手拽到身体上方。 */
     const seated = !!ctx.seated && !!lying;
-    if (!vrm || !vrm.humanoid) { reset(); return; }
+    if (!vrm || !vrm.humanoid) { reset(); return info(null, nodes, camera); }
     vrmRef = vrm;
 
-    /* 1) 感应 + 锁定（滞回）：吸入后看释放圈，而不是内圈，否则抬手抬到一半就掉权重 */
+    /* 1) 感应 + 锁定（滞回）：吸入后看释放圈，而不是内圈，否则抬手抬到一半就掉权重。
+     * pullLock：被拉走期间必须锁死这只手 —— 窗口在动、光标局部坐标瞬变，
+     * 按普通释放圈判定会中途脱锁，拉拽状态机直接被掐断。 */
+    const lock = pullLock || null;
     const live = enabled && !blocked && pointer && pointer.inside && pointerWorld;
     if (!live) {
-      engaged = null;
+      if (!lock) engaged = null;
     } else {
       const lh = nodes.get('leftHand');
       const rh = nodes.get('rightHand');
@@ -615,7 +635,7 @@ export function createHandFollow() {
       if (!engaged) {
         anchor.left.ok = false;
         anchor.right.ok = false;
-      } else if (PM[engaged].d > PM[engaged].hold) {
+      } else if (!lock && PM[engaged].d > PM[engaged].hold) {
         engaged = null;
         anchor.left.ok = false;
         anchor.right.ok = false;
@@ -651,7 +671,7 @@ export function createHandFollow() {
 
     const side = w.left >= w.right ? 'left' : 'right';
     const weight = Math.max(w.left, w.right);
-    if (weight <= 0.002) { hasTarget = false; return; }
+    if (weight <= 0.002) { hasTarget = false; return info(engaged, nodes, camera); }
 
     /* 4) 目标点低通：光标 30Hz 一跳，跟太快就是「甩」，这里压到慢半拍 */
     if (pointer && pointer.inside && pointerWorld) {
@@ -665,7 +685,34 @@ export function createHandFollow() {
       if (!hasTarget) { target.copy(_v1); hasTarget = true; }
       else target.lerp(_v1, 1 - Math.exp(-dt * FOLLOW_SPEED));
     }
-    if (!hasTarget) return;
+    if (!hasTarget) return info(engaged, nodes, camera, weight);
+
+    /* 4b) 被拉走：手臂必须始终水平 —— 目标点不再跟着光标的 y/z 走，
+     * 直接落在「肩高、沿当前水平方向、满臂长」的位置（等于被平着拽住手腕）。
+     * 横向仍由光标驱动（外层按像素残差平移模型），所以无论拉多快，
+     * 大臂小臂都在同一个水平面上，不会因为光标上下漂而垂手/翘手。 */
+    if (ctx.levelW > 0.001) {
+      const upN = nodes.get(side + 'UpperArm');
+      const loN = nodes.get(side + 'LowerArm');
+      const hdN = nodes.get(side + 'Hand');
+      if (upN && loN && hdN) {
+        upN.updateWorldMatrix(true, false);
+        const S = upN.getWorldPosition(_v5);
+        const E = loN.getWorldPosition(_v6);
+        const Hh = hdN.getWorldPosition(_v7);
+        const reach = S.distanceTo(E) + E.distanceTo(Hh);
+        /* 水平方向 = 屏幕「拉动侧」在地面上的方向，用相机右轴取，不再用「肩→手」的
+         * 当前朝向 —— 那是拿 IK 的输出当下一帧的输入，手臂会自激抖动（抖一下方向就变，
+         * 变完再抖回来）。相机右轴只跟视角有关，拉多久都是同一条线。 */
+        _dir.set(1, 0, 0).applyQuaternion(camera.quaternion);
+        _dir.y = 0;
+        if (_dir.lengthSq() < 1e-6) _dir.set(1, 0, 0);
+        _dir.normalize().multiplyScalar((ctx.levelDir || 1) > 0 ? 1 : -1);
+        _v1.copy(S).addScaledVector(_dir, reach * 0.98);
+        _v1.y = S.y;
+        target.lerp(_v1, Math.min(1, ctx.levelW));
+      }
+    }
 
     /* 扭转基准：这只手还没被碰过时才刷新 */
     const loNode = nodes.get(side + 'LowerArm');
@@ -689,6 +736,7 @@ export function createHandFollow() {
         anchor[engaged].ok = true;
       }
     }
+    return info(engaged, nodes, camera, weight);
   }
 
   return { apply, reset, get weights() { return { ...w }; }, get engaged() { return engaged; } };

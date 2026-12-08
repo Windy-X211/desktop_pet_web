@@ -45,6 +45,13 @@
     .row input[type=checkbox] { accent-color: #7c8cff; }
     .row input[type=text] { width: 100%; padding: 4px 6px; border-radius: 6px; border: 1px solid rgba(255,255,255,.16);
       background: rgba(255,255,255,.06); color: #e9ecf7; font-size: 11px; }
+    /* 从属选项：缩进 + 左侧引线，表示它归属上一个勾选项 */
+    .row.sub { padding-left: 16px; position: relative; margin-top: -4px; }
+    .row.sub::before { content: ""; position: absolute; left: 5px; top: 2px; bottom: 3px;
+      border-left: 1px solid rgba(124,140,255,.35); }
+    /* 上游关掉时整行置灰、不可点 */
+    .row.sub.off { opacity: .38; }
+    .row.sub.off label, .row.sub.off input { pointer-events: none; }
     .btns { display: flex; gap: 6px; margin-top: 10px; }
     .btns button {
       flex: 1; padding: 5px 0; border-radius: 7px; border: 1px solid rgba(255,255,255,.16);
@@ -258,6 +265,9 @@
     <div class="row">
       <label>手部跟随光标 <input id="s-handfollow" type="checkbox" /></label>
     </div>
+    <div class="row sub" id="row-pullbyhand">
+      <label>手被拉走（推到极限会拽着模型走） <input id="s-pullbyhand" type="checkbox" /></label>
+    </div>
     <div class="row">
       <label>脚部跟随光标 <input id="s-footfollow" type="checkbox" /></label>
     </div>
@@ -267,11 +277,11 @@
     <div class="row">
       <label>靠近窗口能坐上去 <input id="s-sit" type="checkbox" /></label>
     </div>
-    <div class="row">
-      <label>贴近边缘可依靠 <input id="s-hang" type="checkbox" /></label>
+    <div class="row sub" id="row-lie">
+      <label>坐久了会躺下 <input id="s-lie" type="checkbox" /></label>
     </div>
     <div class="row">
-      <label>坐久了会躺下 <input id="s-lie" type="checkbox" /></label>
+      <label>贴近边缘可依靠 <input id="s-hang" type="checkbox" /></label>
     </div>
     <div class="row">
       <label>靠边藏身露头（含窗口边） <input id="s-peek" type="checkbox" /></label>

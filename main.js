@@ -765,7 +765,7 @@ function startHoverPoll() {
       lastInside = inside; lastInsideLog = Date.now();
       log('[hover] ' + (inside ? 'enter ' : 'leave ') + (p.x - b.x) + ',' + (p.y - b.y));
     }
-    win.webContents.send('hover-point', { x: p.x - b.x, y: p.y - b.y, inside });
+    win.webContents.send('hover-point', { x: p.x - b.x, y: p.y - b.y, gx: p.x, gy: p.y, inside });
   }, 33);
 }
 
@@ -967,6 +967,40 @@ ipcMain.on('drag-window', (_e, { dx, dy }) => {
   const nx = x + Math.round(dx), ny = y + Math.round(dy);
   win.setPosition(nx, ny);
   notePos(nx, ny);
+});
+
+/* ---------------- 被拉走：模型被拽着走时挪窗口 ----------------
+ * 渲染进程每帧报「这一帧还想再挪多少像素」，这里攒着按 25ms 一拍落地：
+ * 60Hz 的 setPosition 会让 DWM 合成落后、留下旧位置残影（walk-move 是同一个道理）。
+ * 位置一律夹进所在屏幕的工作区，到边就停 —— 渲染进程据此切「死顶」姿态。 */
+let pullAcc = 0;
+let pullTimer = null;
+let pullLastAt = 0;
+
+function flushPull() {
+  pullTimer = null;
+  if (!win || win.isDestroyed()) { pullAcc = 0; return; }
+  pullLastAt = Date.now();
+  const d = pullAcc > 0 ? Math.floor(pullAcc) : Math.ceil(pullAcc);
+  if (!d) return;
+  pullAcc -= d;
+  const b = curBounds();
+  let area = null;
+  try { area = screen.getDisplayMatching(b).workArea; } catch (_) {}
+  let nx = b.x + d;
+  if (area) nx = Math.min(Math.max(nx, area.x), area.x + area.width - b.width);
+  if (nx === b.x) { pullAcc = 0; return; }   // 已经贴边：丢掉积压，别攒着等下次一放
+  win.setPosition(nx, b.y);
+  notePos(nx, b.y);
+}
+
+ipcMain.on('pull-move', (_e, dx) => {
+  if (!win || win.isDestroyed()) return;
+  const v = Number(dx);
+  if (!Number.isFinite(v)) return;
+  pullAcc += v;
+  if (pullTimer) return;
+  pullTimer = setTimeout(flushPull, Math.max(0, 25 - (Date.now() - pullLastAt)));
 });
 
 /* ---------------- 桌面漫步：主进程只做执行器 ----------------
@@ -1434,6 +1468,7 @@ async function handle(cmd) {
     case 'walk.now':
     case 'region.list':
     case 'view.get':
+    case 'foot.debug':
     case 'view.reset':
     case 'view.set':
     case 'touch.sim':
