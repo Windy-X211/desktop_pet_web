@@ -3424,8 +3424,10 @@ function loop(now) {
     // dirty = 浮层关掉 / 松手之后强制补发一次：这时两侧状态可能已经失步，
     // 只靠「状态发生变化」永远补不回来
     sendCapture(capture);
-  } else if (hoverPoint.inside) {
+  } else if (!state.ready && hoverPoint.inside) {
     // 模型还没就绪（载入中）时没有像素可探，但浮层照样要能点
+    // 必须显式判 !state.ready：探测被节流跳过的那些帧 probeRequest 也是 null，
+    // 不慎走进这里就会发出「浮层没开 → 穿透」，和上一帧的 CLICKABLE 来回打摆。
     sendCapture(overlayHitAt(hoverPoint.x, hoverPoint.y) || pointerDown);
   }
 }
