@@ -2960,15 +2960,28 @@ function updateStream(now) {
       }
       return;
     }
-    const len = Math.min(names.length, f0.length >> 2);
+    /* 每根骨的步长：默认 4（四元数 xyzw）；带位移的流（MPL 的 world move / path circle）
+     * 是 7（xyzw + 平移 xyz 米）。按帧长除以骨骼数反推，老的 4 步长流完全不受影响 */
+    const stride = names.length ? Math.max(4, Math.round(f0.length / names.length)) : 4;
+    const hasPos = stride >= 7;
+    const len = Math.min(names.length, Math.floor(f0.length / stride));
     for (let i = 0; i < len; i++) {
-      const k = i * 4;
+      const k = i * stride;
       _qs0.set(f0[k], f0[k + 1], f0[k + 2], f0[k + 3]);
       _qs1.set(f1[k], f1[k + 1], f1[k + 2], f1[k + 3]);
       if (_qs0.dot(_qs1) < 0) _qs1.set(-_qs1.x, -_qs1.y, -_qs1.z, -_qs1.w);
       _qsO.copy(_qs0).slerp(_qs1, clamp(frac, 0, 1));
       if (w < 1) { _qsF.copy(_qsO); _qsO.copy(Q_IDENT).slerp(_qsF, w); }
-      state.overrides.set(names[i], { q: [_qsO.x, _qsO.y, _qsO.z, _qsO.w], p: [0, 0, 0], s: [1, 1, 1] });
+      let p = null;
+      if (hasPos) {
+        const t = clamp(frac, 0, 1);
+        p = [
+          lerp(f0[k + 4] || 0, f1[k + 4] || 0, t) * w,
+          lerp(f0[k + 5] || 0, f1[k + 5] || 0, t) * w,
+          lerp(f0[k + 6] || 0, f1[k + 6] || 0, t) * w
+        ];
+      }
+      state.overrides.set(names[i], { q: [_qsO.x, _qsO.y, _qsO.z, _qsO.w], p: p || [0, 0, 0], s: [1, 1, 1] });
     }
     return;
   }
@@ -3415,6 +3428,14 @@ function loop(now) {
     // 露出来的头/手就点不着。这里用骨骼屏幕位置兜一层，几何判定不吃遮挡影响。
     const peekHit = peek.on ? peekHitAt(x, y) : false;
     const clickable = hit || peekHit;
+    // 只在状态翻转时打一行（定位「穿透/可点」来回打摆用）：带 alpha 便于区分是像素变了还是分支走错了
+    if (window.__probeDbg && (raw !== __dbgRaw || clickable !== __dbgCap)) {
+      __dbgRaw = raw; __dbgCap = clickable;
+      console.log('[probe] a=' + alpha + ' raw=' + raw + ' hit=' + hit + ' pend=' + hitPending
+        + ' cap=' + clickable + ' x=' + Math.round(x) + ',' + Math.round(y)
+        + ' hv=' + (hovering ? 1 : 0) + ' peek=' + (peekHit ? 1 : 0)
+        + ' ph=' + hoverPoint.x + ',' + hoverPoint.y);
+    }
     // 浮层按「点」判定，不按「开」判定：只有光标真的落在浮层元素上才接管鼠标，
     // 浮层以外的透明区必须继续穿透（整窗接管会挡住底下所有窗口的点击）
     const overlayHit = overlayHitAt(x, y);
@@ -3454,6 +3475,9 @@ let wheelScale = settings.scale;
  * 改成渲染后读 1 像素的 alpha —— 只在模型真正有像素的地方接管鼠标。 */
 let probeRequest = null;   // {x, y, res?}
 let coverageRequest = null; // {step, resolve} 整帧 alpha 采样请求（面板避让模型用）
+/* 临时诊断：命中判定的翻转日志（只在 raw/cap 变化时打一行），定位打完即删 */
+window.__probeDbg = true;
+let __dbgRaw = null, __dbgCap = null;
 /* 像素探测节流：readPixels 是同步 GPU 回读，每帧一次会把渲染管线反复掐断 */
 const PROBE_INTERVAL = 30;   // ms，约 33Hz
 let probeLastAt = -1e9;
@@ -4340,13 +4364,17 @@ function fadeOutStream(prev) {
     const t = i / n;
     const k = 1 - Math.pow(1 - t, 2);
     if (isQuat) {
-      /* 四元数通道：slerp 到静止姿，等价于沿最短弧收回 */
+      /* 四元数通道：slerp 到静止姿，等价于沿最短弧收回
+       * 步长和播放端一致：4 = 纯四元数，7 = 四元数 + 平移（MPL 的 world move） */
+      const stride = prev.params && prev.params.length
+        ? Math.max(4, Math.round(last.length / prev.params.length)) : 4;
       const row = new Array(last.length);
-      for (let j = 0; j + 3 < last.length; j += 4) {
+      for (let j = 0; j + 3 < last.length; j += stride) {
         _qs0.set(last[j], last[j + 1], last[j + 2], last[j + 3]);
         _qsO.copy(Q_IDENT).slerp(_qs0, 1 - k);
         row[j] = +_qsO.x.toFixed(6); row[j + 1] = +_qsO.y.toFixed(6);
         row[j + 2] = +_qsO.z.toFixed(6); row[j + 3] = +_qsO.w.toFixed(6);
+        for (let q = 4; q < stride; q++) row[j + q] = +(last[j + q] || 0) * (1 - k);
       }
       rows.push(row);
     } else {
@@ -4466,7 +4494,7 @@ async function playMpl(name) {
   const interval = data.interval_ms || 33;
   const put = (values, repeat) => {
     state.stream = newStream({
-      stream_data: { format: 'euler', params: data.params, values, interval, repeat, fade_ms: 200 }
+      stream_data: { format: data.format || 'euler', params: data.params, values, interval, repeat, fade_ms: 200 }
     });
   };
   const tok = anim.token;
