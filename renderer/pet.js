@@ -3189,9 +3189,12 @@ function loop(now) {
   const dtRaw = clock.getDelta();
 
   // 帧率上限：用累加器，别把余量丢掉（丢余量会让动画时间比真实时间慢）
+  // 容差 1ms：60Hz 屏上 V-Sync 每帧 dtRaw 在 16.6~16.7ms 之间抖，严格比较会把这一帧
+  // 整帧丢掉、下一帧累积到 33ms —— 帧率在 60/30 之间打摆，观感就是「一动一卡」。
   const minDt = 1000 / Math.max(15, settings.fpsLimit);
+  const FRAME_EPS = 1.0;
   acc += dtRaw * 1000;
-  if (acc < minDt) return;
+  if (acc + FRAME_EPS < minDt) return;
   const dt = Math.min(acc / 1000, 0.05);
   acc = 0;
 
