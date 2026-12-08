@@ -374,6 +374,16 @@ const REST_DEAD = 0.010;
 const REST_FADE = 0.035;
 
 let SOLVE_W = 1;
+
+/* 只读调试快照：solveLeg 把自己的中间量写进来，createFootFollow().apply() 再补上
+ * pointer/target/实际脚位，最后由 debug() 交给 ws 桥。全程不参与任何计算。 */
+const SDBG = {
+  ok: false, side: null, seated: false,
+  hp: new THREE.Vector3(), lo: new THREE.Vector3(), ank: new THREE.Vector3(),
+  restW: new THREE.Vector3(), clamped: new THREE.Vector3(),
+  l1: 0, l2: 0, near: 0, wEff: 0, d0: 0, dMax: 0, reach: 0
+};
+
 export function solveLeg(side, targetWorld, weight, vrm, nodes, toesNode, restBone, restAnkleWorld, seated, noDead) {
   const up = nodes.get(side + 'UpperLeg');
   const lo = nodes.get(side + 'LowerLeg');
@@ -434,6 +444,23 @@ export function solveLeg(side, targetWorld, weight, vrm, nodes, toesNode, restBo
   const near = target.distanceTo(restW);
   const wEff = noDead ? weight : weight * clamp((near - REST_DEAD) / REST_FADE, 0, 1);
   SOLVE_W = wEff;
+
+  SDBG.ok = true;
+  SDBG.side = side;
+  SDBG.seated = !!seated;
+  SDBG.hp.copy(Hp);
+  SDBG.lo.copy(Kp);
+  SDBG.ank.copy(Ap);
+  SDBG.restW.copy(restW);
+  SDBG.clamped.copy(target);
+  SDBG.l1 = l1;
+  SDBG.l2 = l2;
+  SDBG.near = near;
+  SDBG.wEff = wEff;
+  SDBG.d0 = target.distanceTo(Hp);
+  SDBG.dMax = dMax;
+  SDBG.reach = reach;
+
   if (wEff <= 0.002) return true;
 
   const dir = _dir.copy(target).sub(Hp);
@@ -572,6 +599,13 @@ function addWorldRot(node, axisW, angle) {
   node.updateWorldMatrix(false, true);
 }
 
+/* 支撑脚诊断快照：只在 balancePelvis 真的跑过的那一帧有效（fresh=false 表示这帧没钉） */
+const BD = {
+  fresh: false, side: null, bal: 0, dMax: 0, hpToRest: 0,
+  restW: new THREE.Vector3(),
+  foot: new THREE.Vector3(), err: 0, pinOk: false
+};
+
 /* 重心平衡 · 下半身：骨盆整体倒向支撑侧。
  * 只倾脊柱的话「看起来没在让重心」，髋线得跟着倒；
  * 但髋（normalized 根）一转，两条腿都被带走 —— 支撑脚会被甩出去 3cm 左右，
@@ -588,9 +622,21 @@ function balancePelvis(scene, nodes, vrm, liftSide, amount, rest) {
   const ankle = _v8.copy(rest[support].pos);
   scene.localToWorld(ankle);
   const toes = vrm.humanoid.getNormalizedBoneNode?.(support + 'Toes') || null;
-  if (!solveLeg(support, ankle, 1, vrm, nodes, toes, rest[support], ankle, false, true)) return;
+  BD.fresh = true;
+  BD.side = support;
+  BD.bal = amount;
+  BD.restW.copy(ankle);
+  const pinOk = solveLeg(support, ankle, 1, vrm, nodes, toes, rest[support], ankle, false, true);
+  BD.pinOk = pinOk;
+  BD.dMax = SDBG.dMax;
+  BD.hpToRest = +ankle.distanceTo(SDBG.hp).toFixed(3);
+  if (!pinOk) return;
   const foot = nodes.get(support + 'Foot');
-  if (foot) plantFoot(foot, scene, rest[support].q, 1);   // 支撑脚脚掌依然贴平
+  if (foot) {
+    plantFoot(foot, scene, rest[support].q, 1);   // 支撑脚脚掌依然贴平
+    foot.getWorldPosition(BD.foot);
+    BD.err = +BD.foot.distanceTo(BD.restW).toFixed(3);
+  }
 }
 
 /* 重心平衡 · 上半身：胸背继续倒向支撑侧、头保持水平、手臂当配重 */
@@ -633,6 +679,15 @@ export function createFootFollow() {
   };
 
   let vrmRef = null;
+  let lastNodes = null;   // 只给 debug() 用：静息（weight=0）时也要能读实时脚位
+  /* 只读快照：每帧末尾把这一帧的输入/输出抄一份，供 debug() 读取 */
+  const D = {
+    track: null, side: null, engaged: null, weight: 0, solveW: 0, ok: false, live: false,
+    blocked: false, hasPw: false, hasAnchor: false, seated: false,
+    pw: new THREE.Vector3(), tgt: new THREE.Vector3(), clamped: new THREE.Vector3(),
+    restW: new THREE.Vector3(), hp: new THREE.Vector3(), foot: new THREE.Vector3(),
+    anchor: new THREE.Vector3(), near: 0, d0: 0, dMax: 0, reach: 0, l1: 0, l2: 0
+  };
   const anchorWorld = (side) => (anchor[side].ok
     ? _anchorW.copy(anchor[side].v).applyMatrix4(vrmRef.scene.matrixWorld)
     : null);
@@ -643,6 +698,9 @@ export function createFootFollow() {
     engaged = null;
     hasTarget = false;
     bal = 0;
+    D.ok = false;
+    D.hasPw = false;
+    D.hasAnchor = false;
     for (const s of ['left', 'right']) {
       anchor[s].ok = false;
       rest[s].ok = false;
@@ -675,6 +733,7 @@ export function createFootFollow() {
     const { enabled, vrm, nodes, camera, pointer, pointerWorld, blocked, seated, rawBones } = ctx;
     if (!vrm || !vrm.humanoid) { reset(); return; }
     vrmRef = vrm;
+    lastNodes = nodes;
     const scene = vrm.scene;
 
     const feet = {
@@ -685,6 +744,11 @@ export function createFootFollow() {
 
     /* 1) 感应 + 滞回锁定 */
     const live = enabled && !blocked && pointer && pointer.inside && pointerWorld;
+    D.track = rawBones ? 'seat' : 'stand';
+    BD.fresh = false;
+    D.live = !!live;
+    D.blocked = !!blocked;
+    D.seated = !!seated;
     if (!live) {
       engaged = null;
     } else {
@@ -735,7 +799,11 @@ export function createFootFollow() {
 
     const side = w.left >= w.right ? 'left' : 'right';
     const weight = Math.max(w.left, w.right);
-    if (weight <= 0.002) { hasTarget = false; return; }
+    D.side = side;
+    D.engaged = engaged;
+    D.weight = weight;
+    if (pointerWorld) { D.pw.copy(pointerWorld); D.hasPw = true; } else { D.hasPw = false; }
+    if (weight <= 0.002) { hasTarget = false; D.ok = false; return; }
     if (!rest[side].ok) return;   // 还没采到基准，这帧先不动
 
     /* 3.5) 骨盆先倒向支撑侧，并把支撑脚钉回原位。
@@ -757,6 +825,20 @@ export function createFootFollow() {
     // 静息脚位（世界）：可及盒的基准。用采集值而不是当前脚位，脚才不会越跑越偏。
     const restW = _restW.copy(rest[side].pos).applyMatrix4(scene.matrixWorld);
     const ok = solveLeg(side, target, weight, vrm, nodes, toes, rest[side], restW, seated);
+
+    /* 调试快照：把 solveLeg 的中间量抄出来（下一帧坐姿轨会覆盖 SDBG，所以必须当场抄） */
+    D.ok = ok;
+    D.tgt.copy(target);
+    D.solveW = SDBG.wEff;
+    D.clamped.copy(SDBG.clamped);
+    D.restW.copy(SDBG.restW);
+    D.hp.copy(SDBG.hp);
+    D.near = SDBG.near;
+    D.d0 = SDBG.d0;
+    D.dMax = SDBG.dMax;
+    D.reach = SDBG.reach;
+    D.l1 = SDBG.l1;
+    D.l2 = SDBG.l2;
 
     /* 5) 踝关节回正：抬多高就垂多少，脚掌始终「站得住」 */
     if (ok) {
@@ -781,7 +863,74 @@ export function createFootFollow() {
     /* 6) 重心平衡（上半身）：胸背继续倒向支撑侧，摆动侧手臂外展当配重。
      *    必须压在持手 IK 之前（pet.js 里 footFollow 先跑），否则会把已经对准光标的手带歪。 */
     if (bal > 0.002 && engaged && !seated) balanceTorso(scene, nodes, engaged, bal, rest);
+
+    /* 调试快照：这一帧最终的脚位 / 吸附锚点（IK 之后再取，才反映实际落点） */
+    if (feet[side]) feet[side].getWorldPosition(D.foot);
+    const aw = anchorWorld(side);
+    if (aw) { D.anchor.copy(aw); D.hasAnchor = true; } else { D.hasAnchor = false; }
   }
 
-  return { apply, reset, get weights() { return { ...w }; }, get engaged() { return engaged; } };
+  /* 只读诊断输出：一条命令看清「目标算哪去了」还是「权重没解够」 */
+  function debug() {
+    const r = (v) => [+v.x.toFixed(3), +v.y.toFixed(3), +v.z.toFixed(3)];
+    const dist = (a, b) => +a.distanceTo(b).toFixed(3);
+    return {
+      track: D.track, live: D.live, blocked: D.blocked, seated: D.seated,
+      weight: +D.weight.toFixed(2), solveW: +D.solveW.toFixed(3),
+      near: +D.near.toFixed(3), d0: +D.d0.toFixed(3), dMax: +D.dMax.toFixed(3),
+      reach: +D.reach.toFixed(3), l1: +D.l1.toFixed(3), l2: +D.l2.toFixed(3),
+      /* 关键三角：光标→目标（低通滞后多少）、目标→夹取点（盒子吃掉多少）、
+       * 夹取点→实际脚（IK 没跟上多少，也就是肉眼看到的「分离」） */
+      dPwToTgt: D.hasPw ? dist(D.pw, D.tgt) : null,
+      dTgtToClamp: dist(D.tgt, D.clamped),
+      dClampToFoot: dist(D.clamped, D.foot),
+      dFootToRest: dist(D.foot, D.restW),
+      dHpToClamp: dist(D.hp, D.clamped),
+      pw: D.hasPw ? r(D.pw) : null,
+      tgt: r(D.tgt), clamped: r(D.clamped), restW: r(D.restW),
+      hp: r(D.hp), foot: r(D.foot), anchor: D.hasAnchor ? r(D.anchor) : null,
+      /* 支撑脚：这帧是否被骨盆平衡钉过、钉的落点、钉完的实际脚位、残差 */
+      sup: {
+        fresh: BD.fresh, side: BD.side, bal: +BD.bal.toFixed(3), pinOk: BD.pinOk, err: BD.err,
+        restW: BD.fresh ? r(BD.restW) : null, foot: BD.fresh ? r(BD.foot) : null,
+        hpToRest: BD.fresh ? BD.hpToRest : null,
+        dMax: BD.fresh ? +BD.dMax.toFixed(3) : null
+      },
+      /* 实时读数：跟解算无关，静息（weight=0）时也有效 —— 判断「脚到底在哪」看这一段 */
+      now: nowRead()
+    };
+  }
+
+  /* 直接读骨骼：左右脚的世界位、各自静息基准、两者残差、双脚间距，以及吸附判定用的像素圈 */
+  function nowRead() {
+    if (!vrmRef || !lastNodes) return null;
+    const V = (x) => new THREE.Vector3(x.x, x.y, x.z);
+    const r3 = (v) => [+v.x.toFixed(3), +v.y.toFixed(3), +v.z.toFixed(3)];
+    const mw = vrmRef.scene.matrixWorld;
+    const out = { px: { left: ring('left'), right: ring('right') } };
+    const fw = {};
+    for (const s of ['left', 'right']) {
+      const f = lastNodes.get(s + 'Foot');
+      if (!f) { out[s] = null; continue; }
+      const fp = f.getWorldPosition(V({ x: 0, y: 0, z: 0 }));
+      const rp = rest[s].ok ? V(rest[s].pos).applyMatrix4(mw) : null;
+      fw[s] = fp;
+      out[s] = { foot: r3(fp), rest: rp ? r3(rp) : null, d: rp ? +fp.distanceTo(rp).toFixed(3) : null, w: +w[s].toFixed(2) };
+    }
+    if (fw.left && fw.right) out.feetGap = +fw.left.distanceTo(fw.right).toFixed(3);
+    const hips = lastNodes.get('hips');
+    if (hips) {
+      const hp = hips.getWorldPosition(V({ x: 0, y: 0, z: 0 }));
+      out.hips = r3(hp);
+      if (fw.left && fw.right) out.hipsMid = +hp.distanceTo(fw.left.clone().add(fw.right).multiplyScalar(0.5)).toFixed(3);
+    }
+    return out;
+  }
+
+  function ring(s) {
+    const p = PM[s];
+    return { w: +p.w.toFixed(2), d: +p.d.toFixed(0), inner: +p.inner.toFixed(0), outer: +p.outer.toFixed(0), hold: +p.hold.toFixed(0) };
+  }
+
+  return { apply, reset, debug, get weights() { return { ...w }; }, get engaged() { return engaged; } };
 }
