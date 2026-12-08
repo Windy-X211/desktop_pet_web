@@ -487,8 +487,35 @@ function createWindow() {
 
 /* ---------------- 托盘 ----------------
  * 桌宠是透明穿透窗，没有标题栏也没有任务栏按钮，没有托盘就没法退出。
- * 图标用代码画（免装资源文件）：猫头 = 圆 + 两只三角耳，128 画完缩到 32 抗锯齿。 */
+ * 图标优先用项目里的 icon.png：人像原图直接缩到 32 会糊成一团，所以先按比例裁出
+ * 上部中间的脸部方块，再缩到 32；资源缺失时退回代码画的猫头。 */
+const TRAY_ICON_SOURCE = path.join(ROOT, 'icon.png');
+
+function loadTrayIconFromFile() {
+  try {
+    if (!fs.existsSync(TRAY_ICON_SOURCE)) return null;
+    const img = nativeImage.createFromPath(TRAY_ICON_SOURCE);
+    if (img.isEmpty()) return null;
+    const { width, height } = img.getSize();
+    // 非正方形（如 270x287）裁成方形，否则缩到 32x32 会被拉伸
+    const side = Math.min(width, height);
+    const cropSide = Math.max(1, Math.round(side * 0.62));
+    const cropX = Math.max(0, Math.min(width - cropSide, Math.round((width - cropSide) / 2)));
+    const cropY = Math.max(0, Math.min(height - cropSide, Math.round(height * 0.14)));
+    const cropped = (width === cropSide && height === cropSide)
+      ? img
+      : img.crop({ x: cropX, y: cropY, width: cropSide, height: cropSide });
+    return cropped.resize({ width: 32, height: 32, quality: 'best' });
+  } catch (e) {
+    log('[tray] 项目图标加载失败', e.message);
+    return null;
+  }
+}
+
 function makeTrayIcon() {
+  const fromFile = loadTrayIconFromFile();
+  if (fromFile) return fromFile;
+
   const N = 128, U = N / 32; // U：128 → 32 坐标系换算
   const raw = Buffer.alloc(N * N * 4);
   const inCircle = (x, y, cx, cy, r) => (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r;
