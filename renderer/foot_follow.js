@@ -95,6 +95,8 @@ const _outW = new THREE.Vector3();
 const _upW = new THREE.Vector3();
 const _axisW = new THREE.Vector3();
 const _camPos = new THREE.Vector3();
+const _camFwd = new THREE.Vector3();
+const _depthV = new THREE.Vector3();
 const _proj = new THREE.Vector3();
 const _anchorW = new THREE.Vector3();
 const _ftFwd = new THREE.Vector3();
@@ -253,7 +255,11 @@ const PM = {
 function measureFoot(foot, camera, pointer, out, anchorWorld) {
   foot.getWorldPosition(_v1);
   camera.getWorldPosition(_camPos);
-  const depth = Math.max(0.2, _v1.distanceTo(_camPos));
+  /* 深度必须取「沿视线方向」的分量：透视缩放只跟它有关。
+   * 以前用欧氏距离，把横向偏移也算进去 —— 模型被 walk/pull 挪离视线轴后，
+   * k=focal/depth 变小，感应圈跟着缩水，判定随位置变钝（居中时偏移≈0 所以正常）。 */
+  camera.getWorldDirection(_camFwd);
+  const depth = Math.max(0.2, _depthV.copy(_v1).sub(_camPos).dot(_camFwd));
 
   const focal = (window.innerHeight / 2) / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
   foot.getWorldScale(_scale);

@@ -177,6 +177,8 @@ const _outW = new THREE.Vector3();
 const _fwdW = new THREE.Vector3();
 const _upW = new THREE.Vector3();
 const _camPos = new THREE.Vector3();
+const _camFwd = new THREE.Vector3();
+const _depthV = new THREE.Vector3();
 const _proj = new THREE.Vector3();
 const _proj2 = new THREE.Vector3();
 const _anchorW = new THREE.Vector3();
@@ -204,7 +206,10 @@ const PM = {
 function measureHand(hand, camera, pointer, out, anchorWorld) {
   hand.getWorldPosition(_v1);
   camera.getWorldPosition(_camPos);
-  const depth = Math.max(0.2, _v1.distanceTo(_camPos));
+  /* 深度取「沿视线方向」的分量：透视缩放只取决于它。
+   * 用欧氏距离会把模型离轴的横向偏移也算进分母，模型一被挪走感应圈就缩水。 */
+  camera.getWorldDirection(_camFwd);
+  const depth = Math.max(0.2, _depthV.copy(_v1).sub(_camPos).dot(_camFwd));
 
   const focal = (window.innerHeight / 2) / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
   hand.getWorldScale(_scale);

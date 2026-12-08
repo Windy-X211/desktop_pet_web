@@ -764,12 +764,26 @@ const walk = {
   phase: 0, phase0: 0, fade: 1, token: 0, nextAt: 8 + Math.random() * 6
 };
 
-/* 每米对应多少 CSS 像素：把模型深度处相距 1m 的两点投影到屏幕 */
+/* 模型当前世界参考点：所有「米↔像素」「像素→世界」的换算都以它为准。
+ * camTarget 是加载时按包围盒算死的常量，模型被 walk/pull 挪走之后它仍停在原地，
+ * 继续拿它当基准，尺子（pxPerMeter）和光标求交平面就都留在原点那一套坐标上 ——
+ * 居中时恰好重合所以看不出来，一挪开误差就随位移增长。
+ * 取 hips：跟模型走，且姿态变化时波动最小。 */
+const _refP = new THREE.Vector3();
+function modelRefPoint() {
+  const n = NORM.get('hips');
+  if (n) { n.getWorldPosition(_refP); return _refP; }
+  if (vrm) return _refP.copy(vrm.scene.position);
+  return _refP.copy(camTarget);
+}
+
+/* 每米对应多少 CSS 像素：把模型当前深度处相距 1m 的两点投影到屏幕 */
 function pxPerMeter() {
   camera.updateMatrixWorld();
   const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
-  const a = camTarget.clone().project(camera);
-  const b = camTarget.clone().add(right).project(camera);
+  const P = modelRefPoint().clone();
+  const a = P.clone().project(camera);
+  const b = P.add(right).project(camera);
   const px = Math.abs(b.x - a.x) * 0.5 * window.innerWidth;
   return px > 1 ? px : 200;
 }
@@ -3693,10 +3707,12 @@ function updatePointerWorld(clientX, clientY) {
   pointerNDC.y = -(clientY / window.innerHeight) * 2 + 1;
   const v = new THREE.Vector3(pointerNDC.x, pointerNDC.y, 0.5).unproject(camera);
   const dir = v.sub(camera.position).normalize();
-  // 用「过模型中心、垂直于视线」的平面求交：轨道转到侧面时也不会算飞
+  // 用「过模型当前位置、垂直于视线」的平面求交：轨道转到侧面时也不会算飞
   const fwd = camera.getWorldDirection(new THREE.Vector3());
   const denom = dir.dot(fwd);
-  const t = Math.abs(denom) > 1e-3 ? camTarget.clone().sub(camera.position).dot(fwd) / denom : 5;
+  // 平面的深度必须按模型当前点算（camTarget 是加载时的常量，模型挪走后会和脚/手错开一层）
+  const planeD = modelRefPoint().clone().sub(camera.position).dot(fwd);
+  const t = Math.abs(denom) > 1e-3 ? planeD / denom : 5;
   pointerWorld.copy(camera.position).add(dir.multiplyScalar(Math.max(0.2, t)));
   // 这里必须是世界坐标：拉手/踩脚/撸头的消费方都会自己 worldToLocal。
   // 以前按 walk.offset 再减一次是重复补偿（漫步时会偏半个身位），拉拽位移更是完全没算。
