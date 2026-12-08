@@ -3390,6 +3390,12 @@ function loop(now) {
     mixer?.update(dt);
     // 收势层必须盖在 mixer 之后：片子给的姿态在这里被平滑收回静息
     if (state.life !== false) applyReturn(dt);
+    /* 世界矩阵快照：applyWalkOffset 已经改过 vrm.scene.position，这里统一刷新一次，
+     * 之后到本帧结束 scene.matrixWorld 不再变化。
+     * 否则脚部跟随里 restW（可及盒基准，用 scene.matrixWorld）与 Hp/Ap（髋/踝世界位，
+     * solveLeg 内部会再刷一次矩阵）取自不同时刻 —— 模型位移越大，两者差得越多，
+     * 可及盒整体错位。居中不动时差为 0，所以以前一直没暴露。 */
+    vrm.scene.updateMatrixWorld(true);
     // 坐姿（窗口/任务栏，含躺姿）与站立分两条轨：
     // 站立：follow 写 normalized，vrm.update 前施加（原路径）。
     // 坐姿：坐姿片在 applyStreamOverrides 里覆盖 raw，follow 必须后置到它之后、直接写 raw。
