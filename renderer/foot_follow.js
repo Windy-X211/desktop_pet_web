@@ -97,6 +97,8 @@ const _axisW = new THREE.Vector3();
 const _camPos = new THREE.Vector3();
 const _camFwd = new THREE.Vector3();
 const _depthV = new THREE.Vector3();
+const _pkA = new THREE.Vector3();
+const _pkB = new THREE.Vector3();
 const _proj = new THREE.Vector3();
 const _anchorW = new THREE.Vector3();
 const _ftFwd = new THREE.Vector3();
@@ -686,6 +688,24 @@ export function createFootFollow() {
 
   let vrmRef = null;
   let lastNodes = null;   // 只给 debug() 用：静息（weight=0）时也要能读实时脚位
+
+  /* 峰值记录器：吸附期间每帧记双脚间距/抬升的极值，附一帧现场快照。
+   * 劈叉是瞬态，外面按点查询抓不到，就在应用内部把最坏那一帧留住。
+   * 每次吸附开始时清空，只读、不参与计算。 */
+  const PK = {
+    n: 0, minGap: null, maxGap: null, maxLift: null,
+    snapMin: null, snapMax: null, snapLift: null
+  };
+  const pkReset = () => { PK.n = 0; PK.minGap = null; PK.maxGap = null; PK.maxLift = null; PK.snapMin = null; PK.snapMax = null; PK.snapLift = null; };
+  const pkTake = (extra) => {
+    const r3 = (v) => [+v.x.toFixed(3), +v.y.toFixed(3), +v.z.toFixed(3)];
+    return {
+      n: PK.n, side: extra.side, w: +extra.w.toFixed(2), gap: +extra.gap.toFixed(3), lift: +extra.lift.toFixed(3),
+      dClampToFoot: +extra.dClamp.toFixed(3), dTgtToClamp: +extra.dTgtClamp.toFixed(3),
+      tgt: r3(extra.tgt), clamped: r3(extra.clamped), restW: r3(extra.restW),
+      foot: r3(extra.foot), other: r3(extra.other), hp: r3(extra.hp)
+    };
+  };
   /* 只读快照：每帧末尾把这一帧的输入/输出抄一份，供 debug() 读取 */
   const D = {
     track: null, side: null, engaged: null, weight: 0, solveW: 0, ok: false, live: false,
@@ -707,6 +727,7 @@ export function createFootFollow() {
     D.ok = false;
     D.hasPw = false;
     D.hasAnchor = false;
+    pkReset();
     for (const s of ['left', 'right']) {
       anchor[s].ok = false;
       rest[s].ok = false;
@@ -809,7 +830,7 @@ export function createFootFollow() {
     D.engaged = engaged;
     D.weight = weight;
     if (pointerWorld) { D.pw.copy(pointerWorld); D.hasPw = true; } else { D.hasPw = false; }
-    if (weight <= 0.002) { hasTarget = false; D.ok = false; return; }
+    if (weight <= 0.002) { hasTarget = false; D.ok = false; pkReset(); return; }
     if (!rest[side].ok) return;   // 还没采到基准，这帧先不动
 
     /* 3.5) 骨盆先倒向支撑侧，并把支撑脚钉回原位。
@@ -874,6 +895,24 @@ export function createFootFollow() {
     if (feet[side]) feet[side].getWorldPosition(D.foot);
     const aw = anchorWorld(side);
     if (aw) { D.anchor.copy(aw); D.hasAnchor = true; } else { D.hasAnchor = false; }
+
+    /* 峰值记录：吸附中每帧比一次双脚间距与抬升，留住最坏那一帧 */
+    const other = side === 'left' ? 'right' : 'left';
+    if (weight > 0.3 && feet[side] && feet[other]) {
+      feet[side].getWorldPosition(_pkA);
+      feet[other].getWorldPosition(_pkB);
+      const gap = _pkA.distanceTo(_pkB);
+      const liftM = Math.max(0, _pkA.y - restW.y);
+      PK.n++;
+      const extra = {
+        side, w: weight, gap, lift: liftM,
+        dClamp: D.clamped.distanceTo(D.foot), dTgtClamp: D.tgt.distanceTo(D.clamped),
+        tgt: D.tgt, clamped: D.clamped, restW: D.restW, foot: D.foot, other: _pkB, hp: D.hp
+      };
+      if (PK.minGap == null || gap < PK.minGap) { PK.minGap = gap; PK.snapMin = pkTake(extra); }
+      if (PK.maxGap == null || gap > PK.maxGap) { PK.maxGap = gap; PK.snapMax = pkTake(extra); }
+      if (PK.maxLift == null || liftM > PK.maxLift) { PK.maxLift = liftM; PK.snapLift = pkTake(extra); }
+    }
   }
 
   /* 只读诊断输出：一条命令看清「目标算哪去了」还是「权重没解够」 */
@@ -903,7 +942,15 @@ export function createFootFollow() {
         dMax: BD.fresh ? +BD.dMax.toFixed(3) : null
       },
       /* 实时读数：跟解算无关，静息（weight=0）时也有效 —— 判断「脚到底在哪」看这一段 */
-      now: nowRead()
+      now: nowRead(),
+      /* 本次吸附期间的最坏帧：劈叉看 maxGap，脚被提起看 maxLift */
+      peak: {
+        n: PK.n,
+        minGap: PK.minGap == null ? null : +PK.minGap.toFixed(3),
+        maxGap: PK.maxGap == null ? null : +PK.maxGap.toFixed(3),
+        maxLift: PK.maxLift == null ? null : +PK.maxLift.toFixed(3),
+        snapMin: PK.snapMin, snapMax: PK.snapMax, snapLift: PK.snapLift
+      }
     };
   }
 
