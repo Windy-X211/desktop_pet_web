@@ -262,13 +262,24 @@ function readVrmHumanoid(file) {
     return v;
   }
 
+  /* 绑定姿态下某节点的世界朝向（沿 node 链累乘静息旋转） */
+  function restWorldQ(nodeIdx) {
+    const chain = [];
+    let p = nodeIdx, guard = 0;
+    while (p >= 0 && guard++ < 64) { chain.push(p); p = parentOf[p]; }
+    const q = new THREE.Quaternion();
+    for (let i = chain.length - 1; i >= 0; i--) q.multiply(nodeQ[chain[i]]);
+    return q;
+  }
+
   return {
     bones: rest,
     nodeT,
     nodeQ,
     parentOf,
     nodeToBone: Object.fromEntries(Object.entries(map).map(([k, v]) => [v, k])),
-    dispInFrame
+    dispInFrame,
+    restWorldQ
   };
 }
 
@@ -430,6 +441,12 @@ function convert(srcFile, vrm) {
   };
   const ROOT = 'hips';
   const Kg = (K[ROOT] || new THREE.Quaternion()).clone().normalize();
+  /* 这几根骨不再做绝对方向对齐（见下面的分支）：
+   *   脚踝 → 按「相对自己静息的世界旋转」传递；脚趾 → 按「相对父骨」传递（保留脚趾自身的屈伸） */
+  const REST_RELATIVE = new Set(['leftFoot', 'rightFoot']);
+  const PARENT_RELATIVE = new Set(['leftToes', 'rightToes']);
+  const restWorldFoot = {};
+  for (const k of REST_RELATIVE) if (vrm.bones[k]) restWorldFoot[k] = vrm.restWorldQ(vrm.bones[k].node);
 
   // 父在子前的拓扑顺序（每帧行顺序也按这个来）
   const boneOrder = [];
@@ -437,6 +454,44 @@ function convert(srcFile, vrm) {
 
   const srcOf = {};
   for (const m of mapped) srcOf[m.tgt] = m.src;
+
+  /* ---- 脚的「绑定帧」对齐 ----
+   * 脚掌平面是绑在脚骨上的，光对齐「踝→趾」这条方向、或者只搬「相对静息的旋转」都控制不住鞋底：
+   * 前者把脚掌拧成任意滚转，后者会把源骨架静息本身的脚掌倾角一起搬过来。
+   * 做法是对齐整组基底（右 = 上×前，上 = 鞋底法线，前 = 踝→趾）：
+   *   B_m（模型绑定姿态，世界系）：上 = +Y（模型静息时鞋底法线就是这个方向）
+   *   B_s（源骨架绑定姿态，世界系）：上 = +Y，前 = 脚骨→脚趾 OFFSET
+   *   R_bind = B_s · B_mᵀ
+   * 之后每帧：脚骨世界朝向 = fix · Δ_src · R_bind。
+   * 于是「源骨架鞋底朝哪，模型鞋底就朝哪」，与两具骨架的静息差无关。 */
+  const footBind = {};
+  for (const k of REST_RELATIVE) {
+    const toes = k === 'leftFoot' ? 'leftToes' : 'rightToes';
+    if (!vrm.bones[k] || !vrm.bones[toes] || !restWorldFoot[k] || !srcOf[k]) continue;
+    const q0 = restWorldFoot[k];
+    const fwdM = vrm.dispInFrame(vrm.bones[k].node, vrm.bones[toes].node).applyQuaternion(q0).normalize();
+    const upM = new THREE.Vector3(0, 1, 0);
+    const rightM = new THREE.Vector3().crossVectors(upM, fwdM).normalize();
+    const Bm = new THREE.Matrix4().makeBasis(rightM, upM, fwdM);
+
+    const cb = bvh.bones.find((x) => x.parent === srcOf[k].index && /Toe/i.test(x.name));
+    if (!cb) continue;
+    const fwdS = new THREE.Vector3(...cb.offset).normalize();
+    const upS = new THREE.Vector3(0, 1, 0);
+    const rightS = new THREE.Vector3().crossVectors(upS, fwdS).normalize();
+    const Bs = new THREE.Matrix4().makeBasis(rightS, upS, fwdS);
+
+    const Rm = new THREE.Matrix4().copy(Bs).multiply(new THREE.Matrix4().copy(Bm).transpose());
+    footBind[k] = new THREE.Quaternion().setFromRotationMatrix(Rm).normalize();
+  }
+
+  /* 模型静息时「鞋底法线」在脚骨局部系里的方向（VRM 模型都是脚掌平放绑定的，
+   * 所以世界系的 +Y 就是鞋底朝上的法线）。用来把踝关节的左右翻滚消掉。 */
+  const soleUpLocal = {};
+  for (const k of REST_RELATIVE) {
+    if (!restWorldFoot[k]) continue;
+    soleUpLocal[k] = new THREE.Vector3(0, 1, 0).applyQuaternion(restWorldFoot[k].clone().invert()).normalize();
+  }
 
   // 目标骨局部系里的「首选子骨」静息方向
   const restChildDir = {};
@@ -473,6 +528,42 @@ function convert(srcFile, vrm) {
       if (!par) {
         // 根骨：整体朝向（含左右手性与转向）由全局修正定住
         R = fix.q.clone().multiply(world[srcOf[b].index]).multiply(Kg);
+      } else if (REST_RELATIVE.has(b) && footBind[b]) {
+        /* 脚踝：源骨架鞋底朝向 → 模型的绝对朝向
+         *   tgtWorld = fix · Δ_src · R_bind
+         * Δ_src 是源脚骨的世界旋转（BVH 静息 = 通道全零 = 单位阵），
+         * R_bind 把「模型绑定姿态的脚部基底」扭到「源骨架绑定姿态的脚部基底」，
+         * 所以源鞋底水平时模型鞋底也水平，不再受两具骨架静息差影响。 */
+        const boneIdx = srcOf[b].index;
+        const dq = fix.q.clone().multiply(world[boneIdx]);
+        R = parentWorld.clone().invert().multiply(dq.multiply(footBind[b]));
+        /* 消掉「踝关节侧翻」：这批 CMU 片子里脚掌带一个恒定的内/外翻（实测左右各约 20°），
+         * 直接搬过来鞋底就只有一条边着地，看起来像脚踝直接杵在地上。
+         * 这里把鞋底法线拉回矢状面内 —— 只保留前后俯仰，不保留左右翻滚。 */
+        {
+          const worldQ = parentWorld ? parentWorld.clone().multiply(R) : R.clone();
+          const n = soleUpLocal[b].clone().applyQuaternion(worldQ).normalize();
+          const hipsQ = tgtWorld[ROOT] || new THREE.Quaternion();
+          const fwdW = new THREE.Vector3(0, 0, 1).applyQuaternion(hipsQ); fwdW.y = 0;
+          if (fwdW.lengthSq() > 1e-8) {
+            fwdW.normalize();
+            const latW = new THREE.Vector3().crossVectors(fwdW, new THREE.Vector3(0, 1, 0)).normalize();
+            const nFlat = n.clone().addScaledVector(latW, -n.dot(latW));
+            if (nFlat.lengthSq() > 1e-8) {
+              nFlat.normalize();
+              const dqRoll = new THREE.Quaternion().setFromUnitVectors(n, nFlat);
+              const fixed = dqRoll.multiply(worldQ);
+              R = parentWorld ? parentWorld.clone().invert().multiply(fixed) : fixed;
+            }
+          }
+        }
+      } else if (PARENT_RELATIVE.has(b)) {
+        /* 脚趾：跟着脚走，只保留「相对脚踝」的屈伸，用该骨的 K 共轭换轴 */
+        const boneIdx = srcOf[b].index;
+        const srcPar = bvh.bones[boneIdx].parent;
+        const sLoc = srcPar >= 0 ? world[srcPar].clone().invert().multiply(world[boneIdx]) : world[boneIdx].clone();
+        const M = K[b] || new THREE.Quaternion();
+        R = M.clone().invert().multiply(sLoc).multiply(M);
       } else if (srcDir[b] && restChildDir[b]) {
         // 子骨方向在父系下的目标
         const want = srcDir[b].clone().applyQuaternion(parentWorld.clone().invert()).normalize();
