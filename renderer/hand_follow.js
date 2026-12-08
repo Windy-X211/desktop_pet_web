@@ -203,13 +203,15 @@ const PM = {
 /* 光标到手掌的像素距离 → 权重 + 各圈半径（像素）
  * anchorWorld 是「这只手已经抬到的位置」：测量时取它和静息位置里更近的那个。
  * 否则抬手时手离开静息位，光标反而被判成「离手掌很远」，抬到一半就脱锁。 */
-function measureHand(hand, camera, pointer, out, anchorWorld) {
+function measureHand(hand, camera, pointer, out, anchorWorld, ofs, ofsPx) {
   hand.getWorldPosition(_v1);
   camera.getWorldPosition(_camPos);
   /* 深度取「沿视线方向」的分量：透视缩放只取决于它。
-   * 用欧氏距离会把模型离轴的横向偏移也算进分母，模型一被挪走感应圈就缩水。 */
+   * 再减掉模型的世界位移（ofs），把测量放回「模型在原点」的坐标里。 */
   camera.getWorldDirection(_camFwd);
-  const depth = Math.max(0.2, _depthV.copy(_v1).sub(_camPos).dot(_camFwd));
+  _depthV.copy(_v1).sub(_camPos);
+  if (ofs) _depthV.sub(ofs);
+  const depth = Math.max(0.2, _depthV.dot(_camFwd));
 
   const focal = (window.innerHeight / 2) / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
   hand.getWorldScale(_scale);
@@ -222,10 +224,14 @@ function measureHand(hand, camera, pointer, out, anchorWorld) {
   out.hold = (RADIUS + HOLD_MARGIN) * s * k;
 
   const screenDist = (p) => {
-    _proj.copy(p).project(camera);
+    _proj.copy(p);
+    if (ofs) _proj.sub(ofs);
+    _proj.project(camera);
     const sx = (_proj.x * 0.5 + 0.5) * window.innerWidth;
     const sy = (-_proj.y * 0.5 + 0.5) * window.innerHeight;
-    return Math.hypot(pointer.x - sx, pointer.y - sy);
+    const cx = pointer.x - (ofsPx ? ofsPx.x : 0);
+    const cy = pointer.y - (ofsPx ? ofsPx.y : 0);
+    return Math.hypot(cx - sx, cy - sy);
   };
 
   out.d = screenDist(_v1);
@@ -605,7 +611,7 @@ export function createHandFollow() {
   /* ctx: { enabled, vrm, nodes, camera, pointer:{x,y,inside}, pointerWorld, blocked,
    *        lying, pullLock } */
   function apply(dt, ctx) {
-    const { enabled, vrm, nodes, camera, pointer, pointerWorld, blocked, lying, pullLock } = ctx;
+    const { enabled, vrm, nodes, camera, pointer, pointerWorld, blocked, lying, pullLock, originOffset, originOffsetPx } = ctx;
     /* 坐姿与站姿同一套跟法：位置盒 + computeTarget + 站立扭转限位。
      * 只有「坐久了躺下」才走身体坐标那套（lying 由 pet.js 传 seat.lying），
      * 因为躺姿里模型局部 +Z 已经不是「前」了，位置盒会把手拽到身体上方。 */
@@ -623,8 +629,8 @@ export function createHandFollow() {
     } else {
       const lh = nodes.get('leftHand');
       const rh = nodes.get('rightHand');
-      if (lh) measureHand(lh, camera, pointer, PM.left, anchorWorld('left')); else PM.left.w = 0;
-      if (rh) measureHand(rh, camera, pointer, PM.right, anchorWorld('right')); else PM.right.w = 0;
+      if (lh) measureHand(lh, camera, pointer, PM.left, anchorWorld('left'), originOffset, originOffsetPx); else PM.left.w = 0;
+      if (rh) measureHand(rh, camera, pointer, PM.right, anchorWorld('right'), originOffset, originOffsetPx); else PM.right.w = 0;
 
       if (!engaged) {
         const cand = PM.left.w >= PM.right.w ? 'left' : 'right';

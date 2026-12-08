@@ -769,37 +769,48 @@ const walk = {
  * 继续拿它当基准，尺子（pxPerMeter）和光标求交平面就都留在原点那一套坐标上 ——
  * 居中时恰好重合所以看不出来，一挪开误差就随位移增长。
  * 取 hips：跟模型走，且姿态变化时波动最小。 */
-const _refRaw = new THREE.Vector3();
-const _refSm = new THREE.Vector3();
-let _refReady = false;
-const REF_TAU = 3;   // 参考点低通时间常数（秒的倒数），只压姿态抖动，不追单帧位移
-
-/* 每帧刷一次参考点：取 hips 世界位再低通。
- * 低通只用 x/z 的稳定性就够 —— 横向偏移不会改变「沿视线方向的深度」，
- * 所以滞后不会引进尺度误差，但能压掉抬腿屈膝时髋高的高频抖动。 */
-function refreshModelRef(dt) {
-  const n = NORM.get('hips');
-  if (n) n.getWorldPosition(_refRaw);
-  else if (vrm) _refRaw.copy(vrm.scene.position);
-  else _refRaw.copy(camTarget);
-  if (!_refReady) { _refSm.copy(_refRaw); _refReady = true; }
-  else _refSm.lerp(_refRaw, 1 - Math.exp(-Math.max(dt, 0) * REF_TAU));
+/* 模型相对「原点」的世界位移（walk.offset + handPull.shift + peek.shift 全算在内）。
+ * 所有像素侧的换算（感应圈、像素↔米）都要先减掉它，把模型当成还在原点，
+ * 这样窗口中心的手感逐像素不变，模型挪到哪都只是同一套公式平移到哪。 */
+const _modelBase = new THREE.Vector3();   // 加载完成时 vrm.scene.position
+const _modelOfs = new THREE.Vector3();
+const _ofsPrev = new THREE.Vector3();
+let _ofsReady = false;
+function modelWorldOffset() {
+  if (!vrm) return _modelOfs.set(0, 0, 0);
+  return _modelOfs.copy(vrm.scene.position).sub(_modelBase);
+}
+/* 每帧刷一次（顺便供 debug 读） */
+function refreshModelOfs() {
+  const o = modelWorldOffset();
+  if (!_ofsReady) { _ofsPrev.copy(o); _ofsReady = true; }
+  _ofsPrev.copy(o);
+  return o;
 }
 
-function modelRefPoint() {
-  if (!_refReady) refreshModelRef(0);
-  return _refSm;
-}
-
-/* 每米对应多少 CSS 像素：把模型当前深度处相距 1m 的两点投影到屏幕 */
+/* 每米对应多少 CSS 像素：把模型深度处相距 1m 的两点投影到屏幕。
+ * 基准固定用 camTarget（= 模型加载时的中心，相当于「模型在原点」的那套坐标）：
+ * 模型被 walk/pull 挪走后，这里不做补偿 —— 位移的抵消统一放在下面的原点帧换算里
+ * （measureFoot/measureHand 先减掉模型世界位移再比像素），这样居中手感逐像素不变。 */
 function pxPerMeter() {
   camera.updateMatrixWorld();
   const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
-  const P = modelRefPoint().clone();
-  const a = P.clone().project(camera);
-  const b = P.add(right).project(camera);
+  const a = camTarget.clone().project(camera);
+  const b = camTarget.clone().add(right).project(camera);
   const px = Math.abs(b.x - a.x) * 0.5 * window.innerWidth;
   return px > 1 ? px : 200;
+}
+
+/* 模型位移在屏幕上的像素量：投影「原点帧中心」与「平移后的中心」两点求差。
+ * 感应圈测量时把光标减去这个量，等价于把模型当成还在原点。 */
+const _ofsPx = { x: 0, y: 0 };
+function modelOffsetPx() {
+  camera.updateMatrixWorld();
+  const a = camTarget.clone().project(camera);
+  const b = camTarget.clone().add(modelWorldOffset()).project(camera);
+  _ofsPx.x = (b.x - a.x) * 0.5 * window.innerWidth;
+  _ofsPx.y = -(b.y - a.y) * 0.5 * window.innerHeight;
+  return _ofsPx;
 }
 
 function beginStopping() {
@@ -3168,6 +3179,7 @@ async function loadModel() {
   // 脚落到 y=0，再重新量一次包围盒（取景要用偏移后的坐标）
   const box0 = new THREE.Box3().setFromObject(vrm.scene);
   vrm.scene.position.y -= box0.min.y;
+  _modelBase.copy(vrm.scene.position);   // 原点基准：此后 scene.position 的变化都算「位移」
   const box = new THREE.Box3().setFromObject(vrm.scene);
   const size = box.getSize(new THREE.Vector3());
   const center = box.getCenter(new THREE.Vector3());
@@ -3424,7 +3436,9 @@ function loop(now) {
      * solveLeg 内部会再刷一次矩阵）取自不同时刻 —— 模型位移越大，两者差得越多，
      * 可及盒整体错位。居中不动时差为 0，所以以前一直没暴露。 */
     vrm.scene.updateMatrixWorld(true);
-    refreshModelRef(dt);   // 换算基准点跟着模型走（尺子与光标平面都以它为准）
+    refreshModelOfs();     // 本帧模型相对原点的世界位移（像素侧换算要用它抵消）
+    const ofsNow = modelWorldOffset();
+    const ofsPxNow = modelOffsetPx();
     // 坐姿（窗口/任务栏，含躺姿）与站立分两条轨：
     // 站立：follow 写 normalized，vrm.update 前施加（原路径）。
     // 坐姿：坐姿片在 applyStreamOverrides 里覆盖 raw，follow 必须后置到它之后、直接写 raw。
@@ -3444,7 +3458,9 @@ function loop(now) {
           || seat.mode === 'edgeL' || seat.mode === 'edgeR'
           || peek.on || animActive() || handPull.active,
         seated: false,
-        rawBones: false
+        rawBones: false,
+        originOffset: ofsNow,
+        originOffsetPx: ofsPxNow
       });
       const hf = handFollow.apply(dt, {
         enabled: settings.handFollow !== false,
@@ -3458,7 +3474,9 @@ function loop(now) {
         pullLock: handPull.active ? handPull.side : null,
         // 手臂保持水平：拉拽权重直接进 IK 目标（松开时光标回跟）
         levelW: handPull.armW,
-        levelDir: handPull.dir
+        levelDir: handPull.dir,
+        originOffset: ofsNow,
+        originOffsetPx: ofsPxNow
       });
       // 被拉走：手顶到横向极限后光标继续外推 → 先在窗内被拽着走，顶到窗边再挪窗口
       const wasPulling = handPull.active;
@@ -3507,7 +3525,9 @@ function loop(now) {
         pointerWorld: hoverPoint.inside ? pointerWorld : null,
         blocked: dragging || orbiting || panelOpen() || animActive(),
         seated: true,
-        rawBones: true
+        rawBones: true,
+        originOffset: ofsNow,
+        originOffsetPx: ofsPxNow
       });
       handFollow.apply(dt, {
         enabled: settings.handFollow !== false,
@@ -3518,7 +3538,9 @@ function loop(now) {
         pointerWorld: hoverPoint.inside ? pointerWorld : null,
         blocked: dragging || orbiting || panelOpen() || animActive(),
         seated: true,
-        lying: seat.lying === true
+        lying: seat.lying === true,
+        originOffset: ofsNow,
+        originOffsetPx: ofsPxNow
       });
       // 坐下/躺下不会有拉拽：这里显式关掉，让姿态权重退干净，别把站立时的拉拽姿势留在身上
       handPull.update(dt, { enabled: false });
@@ -3722,12 +3744,11 @@ function updatePointerWorld(clientX, clientY) {
   pointerNDC.y = -(clientY / window.innerHeight) * 2 + 1;
   const v = new THREE.Vector3(pointerNDC.x, pointerNDC.y, 0.5).unproject(camera);
   const dir = v.sub(camera.position).normalize();
-  // 用「过模型当前位置、垂直于视线」的平面求交：轨道转到侧面时也不会算飞
+  // 用「过模型原点中心、垂直于视线」的平面求交：轨道转到侧面时也不会算飞
+  // 平面固定在原点帧（camTarget），模型位移由消费方的原点帧换算抵消
   const fwd = camera.getWorldDirection(new THREE.Vector3());
   const denom = dir.dot(fwd);
-  // 平面的深度必须按模型当前点算（camTarget 是加载时的常量，模型挪走后会和脚/手错开一层）
-  const planeD = modelRefPoint().clone().sub(camera.position).dot(fwd);
-  const t = Math.abs(denom) > 1e-3 ? planeD / denom : 5;
+  const t = Math.abs(denom) > 1e-3 ? camTarget.clone().sub(camera.position).dot(fwd) / denom : 5;
   pointerWorld.copy(camera.position).add(dir.multiplyScalar(Math.max(0.2, t)));
   // 这里必须是世界坐标：拉手/踩脚/撸头的消费方都会自己 worldToLocal。
   // 以前按 walk.offset 再减一次是重复补偿（漫步时会偏半个身位），拉拽位移更是完全没算。

@@ -254,14 +254,15 @@ const PM = {
 /* 光标到脚踝的像素距离 → 权重 + 各圈半径（像素）
  * anchorWorld = 这只脚已经抬到的位置：测量时取它和静息位置里更近的那个，
  * 否则脚一抬离静息位，光标就被判成「离脚很远」，抬到一半就脱锁。 */
-function measureFoot(foot, camera, pointer, out, anchorWorld) {
+function measureFoot(foot, camera, pointer, out, anchorWorld, ofs, ofsPx) {
   foot.getWorldPosition(_v1);
   camera.getWorldPosition(_camPos);
-  /* 深度必须取「沿视线方向」的分量：透视缩放只跟它有关。
-   * 以前用欧氏距离，把横向偏移也算进去 —— 模型被 walk/pull 挪离视线轴后，
-   * k=focal/depth 变小，感应圈跟着缩水，判定随位置变钝（居中时偏移≈0 所以正常）。 */
+  /* 深度取「沿视线方向」的分量：透视缩放只取决于它。
+   * 再减掉模型的世界位移（ofs），让测量发生在「模型在原点」的那套坐标里。 */
   camera.getWorldDirection(_camFwd);
-  const depth = Math.max(0.2, _depthV.copy(_v1).sub(_camPos).dot(_camFwd));
+  _depthV.copy(_v1).sub(_camPos);
+  if (ofs) _depthV.sub(ofs);
+  const depth = Math.max(0.2, _depthV.dot(_camFwd));
 
   const focal = (window.innerHeight / 2) / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
   foot.getWorldScale(_scale);
@@ -273,10 +274,15 @@ function measureFoot(foot, camera, pointer, out, anchorWorld) {
   out.hold = (RADIUS + HOLD_MARGIN) * s * k;
 
   const screenDist = (p) => {
-    _proj.copy(p).project(camera);
+    _proj.copy(p);
+    if (ofs) _proj.sub(ofs);          // 世界点换到「模型在原点」的坐标
+    _proj.project(camera);
     const sx = (_proj.x * 0.5 + 0.5) * window.innerWidth;
     const sy = (-_proj.y * 0.5 + 0.5) * window.innerHeight;
-    return Math.hypot(pointer.x - sx, pointer.y - sy);
+    // 光标同样减掉模型在屏幕上的位移，两边才在同一个原点帧里比
+    const cx = pointer.x - (ofsPx ? ofsPx.x : 0);
+    const cy = pointer.y - (ofsPx ? ofsPx.y : 0);
+    return Math.hypot(cx - sx, cy - sy);
   };
 
   out.d = screenDist(_v1);
@@ -709,7 +715,8 @@ export function createFootFollow() {
   /* 只读快照：每帧末尾把这一帧的输入/输出抄一份，供 debug() 读取 */
   const D = {
     track: null, side: null, engaged: null, weight: 0, solveW: 0, ok: false, live: false,
-    blocked: false, hasPw: false, hasAnchor: false, seated: false,
+    blocked: false, hasPw: false, hasAnchor: false, seated: false, hasOfs: false,
+    ofs: new THREE.Vector3(),
     pw: new THREE.Vector3(), tgt: new THREE.Vector3(), clamped: new THREE.Vector3(),
     restW: new THREE.Vector3(), hp: new THREE.Vector3(), foot: new THREE.Vector3(),
     anchor: new THREE.Vector3(), near: 0, d0: 0, dMax: 0, reach: 0, l1: 0, l2: 0
@@ -757,7 +764,7 @@ export function createFootFollow() {
 
   /* ctx: { enabled, vrm, nodes, camera, pointer:{x,y,inside}, pointerWorld, blocked, seated, rawBones } */
   function apply(dt, ctx) {
-    const { enabled, vrm, nodes, camera, pointer, pointerWorld, blocked, seated, rawBones } = ctx;
+    const { enabled, vrm, nodes, camera, pointer, pointerWorld, blocked, seated, rawBones, originOffset, originOffsetPx } = ctx;
     if (!vrm || !vrm.humanoid) { reset(); return; }
     vrmRef = vrm;
     lastNodes = nodes;
@@ -772,6 +779,7 @@ export function createFootFollow() {
     /* 1) 感应 + 滞回锁定 */
     const live = enabled && !blocked && pointer && pointer.inside && pointerWorld;
     D.track = rawBones ? 'seat' : 'stand';
+    if (originOffset) { D.ofs.copy(originOffset); D.hasOfs = true; } else { D.hasOfs = false; }
     BD.fresh = false;
     D.live = !!live;
     D.blocked = !!blocked;
@@ -779,8 +787,8 @@ export function createFootFollow() {
     if (!live) {
       engaged = null;
     } else {
-      if (feet.left) measureFoot(feet.left, camera, pointer, PM.left, anchorWorld('left')); else PM.left.w = 0;
-      if (feet.right) measureFoot(feet.right, camera, pointer, PM.right, anchorWorld('right')); else PM.right.w = 0;
+      if (feet.left) measureFoot(feet.left, camera, pointer, PM.left, anchorWorld('left'), originOffset, originOffsetPx); else PM.left.w = 0;
+      if (feet.right) measureFoot(feet.right, camera, pointer, PM.right, anchorWorld('right'), originOffset, originOffsetPx); else PM.right.w = 0;
 
       if (!engaged) {
         const cand = PM.left.w >= PM.right.w ? 'left' : 'right';
@@ -921,6 +929,7 @@ export function createFootFollow() {
     const dist = (a, b) => +a.distanceTo(b).toFixed(3);
     return {
       track: D.track, live: D.live, blocked: D.blocked, seated: D.seated,
+      hasOfs: D.hasOfs, ofs: D.hasOfs ? r(D.ofs) : null,
       weight: +D.weight.toFixed(2), solveW: +D.solveW.toFixed(3),
       near: +D.near.toFixed(3), d0: +D.d0.toFixed(3), dMax: +D.dMax.toFixed(3),
       reach: +D.reach.toFixed(3), l1: +D.l1.toFixed(3), l2: +D.l2.toFixed(3),
