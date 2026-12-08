@@ -333,7 +333,8 @@ const mplCache = new Map();   // file -> { mtime, data }
  * 子进程连 127.0.0.1 时没人 accept，5 秒后报 "ws connect timeout"。 */
 function compileMpl(id) {
   const dir = mplDir();
-  if (!/^[\w.-]+$/.test(id)) return Promise.resolve({ ok: false, error: '名字非法' });
+  // 脚本名允许中文（面板里直接显示中文动作名），但不许出现路径分隔符、通配符这类能跳出目录的字符
+  if (!/^[\p{L}\p{N}_.\-]+$/u.test(id)) return Promise.resolve({ ok: false, error: '名字非法' });
   const file = path.join(dir, id + '.mpl');
   if (!fs.existsSync(file)) return Promise.resolve({ ok: false, error: '没有这个脚本：' + id });
 
