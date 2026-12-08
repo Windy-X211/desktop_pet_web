@@ -769,12 +769,26 @@ const walk = {
  * 继续拿它当基准，尺子（pxPerMeter）和光标求交平面就都留在原点那一套坐标上 ——
  * 居中时恰好重合所以看不出来，一挪开误差就随位移增长。
  * 取 hips：跟模型走，且姿态变化时波动最小。 */
-const _refP = new THREE.Vector3();
-function modelRefPoint() {
+const _refRaw = new THREE.Vector3();
+const _refSm = new THREE.Vector3();
+let _refReady = false;
+const REF_TAU = 3;   // 参考点低通时间常数（秒的倒数），只压姿态抖动，不追单帧位移
+
+/* 每帧刷一次参考点：取 hips 世界位再低通。
+ * 低通只用 x/z 的稳定性就够 —— 横向偏移不会改变「沿视线方向的深度」，
+ * 所以滞后不会引进尺度误差，但能压掉抬腿屈膝时髋高的高频抖动。 */
+function refreshModelRef(dt) {
   const n = NORM.get('hips');
-  if (n) { n.getWorldPosition(_refP); return _refP; }
-  if (vrm) return _refP.copy(vrm.scene.position);
-  return _refP.copy(camTarget);
+  if (n) n.getWorldPosition(_refRaw);
+  else if (vrm) _refRaw.copy(vrm.scene.position);
+  else _refRaw.copy(camTarget);
+  if (!_refReady) { _refSm.copy(_refRaw); _refReady = true; }
+  else _refSm.lerp(_refRaw, 1 - Math.exp(-Math.max(dt, 0) * REF_TAU));
+}
+
+function modelRefPoint() {
+  if (!_refReady) refreshModelRef(0);
+  return _refSm;
 }
 
 /* 每米对应多少 CSS 像素：把模型当前深度处相距 1m 的两点投影到屏幕 */
@@ -3410,6 +3424,7 @@ function loop(now) {
      * solveLeg 内部会再刷一次矩阵）取自不同时刻 —— 模型位移越大，两者差得越多，
      * 可及盒整体错位。居中不动时差为 0，所以以前一直没暴露。 */
     vrm.scene.updateMatrixWorld(true);
+    refreshModelRef(dt);   // 换算基准点跟着模型走（尺子与光标平面都以它为准）
     // 坐姿（窗口/任务栏，含躺姿）与站立分两条轨：
     // 站立：follow 写 normalized，vrm.update 前施加（原路径）。
     // 坐姿：坐姿片在 applyStreamOverrides 里覆盖 raw，follow 必须后置到它之后、直接写 raw。
