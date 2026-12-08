@@ -2412,12 +2412,23 @@ function composeLife(dt) {
   base.t += dt;
   brain.nextAt -= dt;
 
-  const pose = new Map();
+  // 容器每帧复用：这两个 Map 和里面的 [x,y,z] 只在「当帧」被 applyLife / recordTrace 读完，
+  // 之前每帧新建 2 个 Map + 几十个数组，在 700MB+ 堆上就是持续的 GC 抖动。
+  lifePose.clear();
+  lifeMorphs.clear();
+  lifePoseN = 0;
+  const pose = lifePose;
   const add = (k, x = 0, y = 0, z = 0, w = 1) => {
-    const c = pose.get(k) || [0, 0, 0];
-    pose.set(k, [c[0] + x * w, c[1] + y * w, c[2] + z * w]);
+    let c = pose.get(k);
+    if (!c) {
+      c = lifePosePool[lifePoseN] || (lifePosePool[lifePoseN] = [0, 0, 0]);
+      lifePoseN++;
+      c[0] = 0; c[1] = 0; c[2] = 0;
+      pose.set(k, c);
+    }
+    c[0] += x * w; c[1] += y * w; c[2] += z * w;
   };
-  const morphs = new Map();
+  const morphs = lifeMorphs;
 
   /* 1) 呼吸（最底层，永远在） */
   const br = Math.sin(base.t * 1.7);
@@ -2439,8 +2450,12 @@ function composeLife(dt) {
 
   /* 3) 手臂自然摆动（在 normalized 空间，基准是"自然下垂"） */
   const armPhase = Math.sin(base.t * 0.62);
-  const armSwing = { left: armPhase * 4.2, right: -armPhase * 4.2 };
-  const armRaise = { left: 0, right: 0 };   // 抬臂（坐窗口抓边用），绕世界 Z 轴
+  const armSwing = lifeArm.swing;
+  armSwing.left = armPhase * 4.2;
+  armSwing.right = -armPhase * 4.2;
+  const armRaise = lifeArm.raise;   // 抬臂（坐窗口抓边用），绕世界 Z 轴
+  armRaise.left = 0;
+  armRaise.right = 0;
   add('leftLowerArm', -Math.abs(armPhase) * 2.5, 0, 0);
   add('rightLowerArm', -Math.abs(armPhase) * 2.5, 0, 0);
 
@@ -2598,8 +2613,16 @@ function composeLife(dt) {
     armRaise.right += pp.armRaise.right * peek.w;
   }
 
-  return { pose, armSwing, armRaise, morphs };
+  return lifeObj;
 }
+
+/* composeLife 的每帧复用容器（只活一帧，applyLife / recordTrace 同帧读完） */
+const lifePose = new Map();
+const lifeMorphs = new Map();
+const lifePosePool = [];     // [x,y,z] 小数组池，按出现顺序复用
+let lifePoseN = 0;
+const lifeArm = { swing: { left: 0, right: 0 }, raise: { left: 0, right: 0 } };
+const lifeObj = { pose: lifePose, morphs: lifeMorphs, armSwing: lifeArm.swing, armRaise: lifeArm.raise };
 
 /* ============================ 视线 ============================ */
 const pointerWorld = new THREE.Vector3(0, 1.4, 0);
@@ -2705,9 +2728,21 @@ function applyReturn(dt) {
 }
 
 /* ============================ 应用姿态 ============================ */
+/* applyLife 每帧复用容器（原先每帧 new 一个 Set + 十来个四元数/向量） */
+const touchedSet = new Set();
+const _armPq = new THREE.Quaternion();
+const _armPqInv = new THREE.Quaternion();
+const _armDq = new THREE.Quaternion();
+const _armQ = new THREE.Quaternion();
+const _armLz = new THREE.Quaternion();
+const _raiseQ = new THREE.Quaternion();
+const _axisX = new THREE.Vector3(1, 0, 0);
+const _axisZ = new THREE.Vector3(0, 0, 1);
+
 function applyLife(life, blink) {
   const { pose, armSwing, morphs } = life;
-  const touched = new Set();
+  const touched = touchedSet;
+  touched.clear();
 
   for (const [key, e] of pose) {
     const n = NORM.get(key);
@@ -2719,7 +2754,7 @@ function applyLife(life, blink) {
 
   // 手臂：基准（自然下垂）+ 绕世界 X 轴前后摆（局部轴可能是手臂自身方向，会变成"拧"，所以换算到世界轴）
   // 抬臂（armRaise）绕世界 Z 轴：左臂 +Z 抬向外侧，右臂取反，正数=抬高
-  const _raiseQ = new THREE.Quaternion();
+  // 临时量全部走模块级容器：原先每条手臂每帧要 new 6 个对象的开销
   for (const side of ['left', 'right']) {
     const key = side + 'UpperArm';
     const n = NORM.get(key);
@@ -2727,14 +2762,15 @@ function applyLife(life, blink) {
     if (!n || !baseQ) continue;
     const swing = armSwing[side] || 0;
     const parent = n.parent || vrm.scene;
-    const pq = parent.getWorldQuaternion(new THREE.Quaternion());
-    const dq = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), THREE.MathUtils.degToRad(swing));
-    const localDelta = pq.clone().invert().multiply(dq).multiply(pq);
+    const pq = parent.getWorldQuaternion(_armPq);
+    const pqInv = _armPqInv.copy(pq).invert();
+    const dq = _armDq.setFromAxisAngle(_axisX, THREE.MathUtils.degToRad(swing));
+    const localDelta = _armQ.copy(pqInv).multiply(dq).multiply(pq);
     let q = localDelta.multiply(baseQ);
     const raise = (life.armRaise && life.armRaise[side]) || 0;
     if (raise) {
-      _raiseQ.setFromAxisAngle(new THREE.Vector3(0, 0, 1), THREE.MathUtils.degToRad(raise * (side === 'left' ? 1 : -1)));
-      const lz = pq.clone().invert().multiply(_raiseQ).multiply(pq);
+      _raiseQ.setFromAxisAngle(_axisZ, THREE.MathUtils.degToRad(raise * (side === 'left' ? 1 : -1)));
+      const lz = _armLz.copy(pqInv).multiply(_raiseQ).multiply(pq);
       q = lz.multiply(q);
     }
     n.quaternion.copy(q);
@@ -2848,6 +2884,11 @@ function newStream(payload) {
   };
 }
 
+/* updateStream 的每帧复用容器 */
+const _os0 = new Map(), _os1 = new Map(), _ms0 = new Map(), _ms1 = new Map();
+const slotPool = [];
+let slotPoolN = 0;
+
 function buildOverrides(st, values, out, morphOut) {
   if (!values) return;
   for (let i = 0; i < st.params.length; i++) {
@@ -2860,7 +2901,14 @@ function buildOverrides(st, values, out, morphOut) {
     const bone = parts[0], kind = parts[1], axis = 'xyz'.indexOf(parts[2].toLowerCase());
     if (axis < 0) continue;
     let slot = out.get(bone);
-    if (!slot) { slot = { r: [0, 0, 0], p: [0, 0, 0], s: [1, 1, 1] }; out.set(bone, slot); }
+    if (!slot) {
+      slot = slotPool[slotPoolN] || (slotPool[slotPoolN] = { r: [0, 0, 0], p: [0, 0, 0], s: [1, 1, 1] });
+      slotPoolN++;
+      slot.r[0] = 0; slot.r[1] = 0; slot.r[2] = 0;
+      slot.p[0] = 0; slot.p[1] = 0; slot.p[2] = 0;
+      slot.s[0] = 1; slot.s[1] = 1; slot.s[2] = 1;
+      out.set(bone, slot);
+    }
     if (kind === 'rotation' || kind === 'world') slot.r[axis] = v;
     else if (kind === 'translation' || kind === 'position') slot.p[axis] = v;
     else if (kind === 'scale') slot.s[axis] = v;
@@ -2870,6 +2918,9 @@ function buildOverrides(st, values, out, morphOut) {
 function updateStream(now) {
   state.overrides.clear();
   state.streamMorphs.clear();
+  // 临时容器复用（每帧新建 4 个 Map + 每个骨骼 3 个数组，是流式播放时的主要垃圾来源）
+  _os0.clear(); _os1.clear(); _ms0.clear(); _ms1.clear();
+  slotPoolN = 0;
   const st = state.stream;
   if (!st || !Array.isArray(st.frames) || st.frames.length === 0) return;
 
@@ -2879,7 +2930,7 @@ function updateStream(now) {
   let frac = raw - i0;
   if (!Number.isFinite(i0)) i0 = 0;     // 时间/间隔算出 NaN 时别让帧索引整个塌掉
   frac = Number.isFinite(frac) ? frac : 0;
-  const o0 = new Map(), o1 = new Map(), m0 = new Map(), m1 = new Map();
+  const o0 = _os0, o1 = _os1, m0 = _ms0, m1 = _ms1;
 
   if (st.form === 'quat') {
     /* 四元数通道：直接 slerp，淡入是 slerp(静止, 目标, w)
