@@ -3315,8 +3315,17 @@ function loop(now) {
 
   // 命中探测：渲染前挂请求，渲染后读像素（此时帧缓冲还没被提交）
   // 浮层开着也要探测：浮层以外的透明区要靠像素判定继续穿透
+  // 节流：readPixels 是同步 GPU 回读（会强制刷管线），每帧一次正是「鼠标压上去就卡」的元凶。
+  // 常态 33Hz 足够；进入窗口 / 浮层状态变化 / 按下抬起这些切换点仍然立刻探一次。
+  if (!hoverPoint.inside) probeWasInside = false;
   if (state.ready && !probeRequest && hoverPoint.inside) {
-    probeRequest = { x: hoverPoint.x, y: hoverPoint.y };
+    const forceProbe = !probeWasInside || hoverPoint.dirty || probeWasDown !== pointerDown;
+    if (forceProbe || now - probeLastAt >= PROBE_INTERVAL) {
+      probeRequest = { x: hoverPoint.x, y: hoverPoint.y };
+      probeWasInside = true;
+      probeWasDown = pointerDown;
+      probeLastAt = now;
+    }
   }
   renderer.render(scene, camera);
 
@@ -3335,9 +3344,8 @@ function loop(now) {
       const dpr = renderer.getPixelRatio();
       const px = clamp(Math.round(x * dpr), 0, Math.round(renderer.domElement.width) - 1);
       const py = clamp(Math.round((window.innerHeight - y) * dpr), 0, Math.round(renderer.domElement.height) - 1);
-      const buf = new Uint8Array(4);
-      gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-      alpha = buf[3];
+      gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, probeBuf);
+      alpha = probeBuf[3];
     } catch (e) {
       alpha = 0;
     }
@@ -3393,6 +3401,12 @@ let wheelScale = settings.scale;
  * 改成渲染后读 1 像素的 alpha —— 只在模型真正有像素的地方接管鼠标。 */
 let probeRequest = null;   // {x, y, res?}
 let coverageRequest = null; // {step, resolve} 整帧 alpha 采样请求（面板避让模型用）
+/* 像素探测节流：readPixels 是同步 GPU 回读，每帧一次会把渲染管线反复掐断 */
+const PROBE_INTERVAL = 30;   // ms，约 33Hz
+let probeLastAt = -1e9;
+let probeWasInside = false;
+let probeWasDown = false;
+const probeBuf = new Uint8Array(4);   // 复用，别每帧 new
 const hoverPoint = { x: -1, y: -1, inside: false, dirty: false };
 let lastCaptureSent = null;
 let hitPending = 0;
@@ -3451,9 +3465,8 @@ function runProbe() {
     const dpr = renderer.getPixelRatio();
     const px = clamp(Math.round(x * dpr), 0, Math.round(renderer.domElement.width) - 1);
     const py = clamp(Math.round((window.innerHeight - y) * dpr), 0, Math.round(renderer.domElement.height) - 1);
-    const buf = new Uint8Array(4);
-    gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-    alpha = buf[3];
+    gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, probeBuf);
+    alpha = probeBuf[3];
   } catch (e) {
     alpha = 0;
   }
