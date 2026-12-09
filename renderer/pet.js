@@ -3015,6 +3015,7 @@ function newStream(payload) {
     params: sd.params || payload.params || [],
     frames: (sd.values || payload.values || []).map((r) => r.slice()),
     interval: Math.max(8, sd.interval || 33),
+    speed: clamp(Number(sd.speed ?? 1) || 1, 0.1, 4),   // 帧推进倍速（1 = 原速）
     repeat: !!(sd.repeat ?? false),
     fade: Math.max(0, sd.fade_ms ?? 150),
     startedAt: performance.now()
@@ -3061,7 +3062,8 @@ function updateStream(now) {
   const st = state.stream;
   if (!st || !Array.isArray(st.frames) || st.frames.length === 0) return;
 
-  const raw = (now - st.startedAt) / st.interval;
+  // speed 只缩放帧推进，不改 interval：倍速播放时帧间隔等效变短
+  const raw = (now - st.startedAt) * (st.speed || 1) / st.interval;
   const n = st.frames.length;
   let i0 = Math.floor(raw);
   let frac = raw - i0;
@@ -4344,6 +4346,8 @@ const anim = {
   dirs: { bvh: '', vrma: '', mpl: '' },
   err: { bvh: null, vrma: null, mpl: null },
   current: null, curSource: null, loop: false,
+  speed: 1,                 // 播放倍速（动画库滑杆），只管动画库点播
+  nextAtMs: null, nextFn: null, nextPad: 0,   // 已排的片内事件（切段/片尾），改倍速要重排
   cache: new Map(),         // BVH 帧数据
   clipCache: new Map(),     // VRMA AnimationClip
   action: null, clip: null, timer: null, token: 0, walkWas: true, finHandler: null
@@ -4668,10 +4672,64 @@ function stopAction() {
   releaseAction();
 }
 
+/* ---------------- 倍速 ---------------- */
+const ANIM_SPEED_MIN = 0.25, ANIM_SPEED_MAX = 2.5;
+
+/* 当前这一遍已经走过的「片内时间」毫秒：不受倍速影响，用来重排定时器。
+ * 流式（BVH/MPL）取时间轴，VRMA 取 action.time。 */
+function animMediaElapsed() {
+  const st = state.stream;
+  if (st && anim.current) {
+    const passed = performance.now() - st.startedAt;
+    return Math.max(0, passed) * (st.speed || 1);
+  }
+  const act = anim.action;
+  if (act && anim.clip) return Math.max(0, act.time * 1000);
+  return 0;
+}
+
+/* 片内时间走到 atMs 时执行 fn（切段 / 片尾）。
+ * 倍速变了就按「剩余片内时间 ÷ 新倍速」重排，动画不会被卡在末帧干等。 */
+function armAnimEvent(tok, atMs, fn, pad = 0) {
+  clearTimeout(anim.timer);
+  anim.nextAtMs = atMs;
+  anim.nextFn = fn;
+  anim.nextPad = pad;
+  const remain = Math.max(0, atMs - animMediaElapsed());
+  anim.timer = setTimeout(() => {
+    if (tok !== anim.token) return;
+    anim.nextAtMs = null;
+    anim.nextFn = null;
+    fn();
+  }, remain / (anim.speed || 1) + pad);
+}
+
+/* 改倍速：当下的片内进度不跳（先按旧倍速结算已走过的时间），在播的定时器跟着重排 */
+function setAnimSpeed(v) {
+  const sp = clamp(Number(v) || 1, ANIM_SPEED_MIN, ANIM_SPEED_MAX);
+  const old = anim.speed || 1;
+  anim.speed = sp;
+
+  const st = state.stream;
+  if (st && anim.current && !seatClip.playing) {
+    const now = performance.now();
+    const passed = Math.max(0, now - st.startedAt);
+    // 片内进度 = passed * old；换成新倍速后要走过 passed*old/sp 才算同一处
+    st.startedAt = now - passed * (old / sp);
+    st.speed = sp;
+  }
+  if (anim.action) anim.action.timeScale = sp;   // VRMA：mixer 自己按 timeScale 推进
+
+  if (anim.nextAtMs != null && anim.nextFn) armAnimEvent(anim.token, anim.nextAtMs, anim.nextFn, anim.nextPad);
+  return sp;
+}
+
 /* ---------------- 播放 ---------------- */
 function beginAnimCommon() {
   anim.token++;
   clearTimeout(anim.timer);
+  anim.nextAtMs = null;
+  anim.nextFn = null;
   detachFin();
   clearReturn();                // 新动画从干净姿态起步，别和上一段收势打架
   // 播放期间关掉自主走动，否则会一边跳舞一边横移
@@ -4713,7 +4771,7 @@ async function playMpl(name) {
   const interval = data.interval_ms || 33;
   const put = (values, repeat) => {
     state.stream = newStream({
-      stream_data: { format: data.format || 'euler', params: data.params, values, interval, repeat, fade_ms: 200 }
+      stream_data: { format: data.format || 'euler', params: data.params, values, interval, repeat, fade_ms: 200, speed: anim.speed }
     });
   };
   const tok = anim.token;
@@ -4723,10 +4781,7 @@ async function playMpl(name) {
      * 尾段必须挂在最后（编译器已强制），所以这里只是「切一次」，不会回到前缀。 */
     const i0 = Math.max(1, Math.min(data.values.length - 1, Math.round(data.loop.from_ms / interval)));
     put(data.values.slice(0, i0), false);
-    anim.timer = setTimeout(() => {
-      if (tok !== anim.token) return;
-      put(data.values.slice(i0), true);
-    }, i0 * interval);
+    armAnimEvent(tok, i0 * interval, () => put(data.values.slice(i0), true));
     renderAnimList();
     return { ok: true, source: 'mpl', name, frames: data.values.length, duration_ms: data.duration_ms, bones: data.bones, loop_from: data.loop.from_ms };
   }
@@ -4741,7 +4796,7 @@ async function playMpl(name) {
   put(data.values, anim.loop);
   const durMs = interval * data.values.length;
   if (!anim.loop) {
-    anim.timer = setTimeout(() => { if (tok === anim.token) pendingAnimEnd = true; }, durMs + 120);
+    armAnimEvent(tok, durMs, () => { pendingAnimEnd = true; }, 120);
   }
   renderAnimList();
   return { ok: true, source: 'mpl', name, frames: data.values.length, duration_ms: Math.round(durMs), bones: data.bones, loop: anim.loop };
@@ -4768,13 +4823,14 @@ async function playBvh(name) {
       values: data.values,
       interval: data.interval_ms || (1000 / (data.fps || 30)),
       repeat: anim.loop,
-      fade_ms: 200
+      fade_ms: 200,
+      speed: anim.speed
     }
   });
   const durMs = (data.interval_ms || 33) * data.values.length;
   if (!anim.loop) {
     const tok = anim.token;
-    anim.timer = setTimeout(() => { if (tok === anim.token) pendingAnimEnd = true; }, durMs + 120);
+    armAnimEvent(tok, durMs, () => { pendingAnimEnd = true; }, 120);
   }
   renderAnimList();
   return { ok: true, source: 'bvh', name, frames: data.values.length, duration_ms: Math.round(durMs), loop: anim.loop };
@@ -4796,6 +4852,7 @@ async function playVrma(name) {
 
   const act = mixer.clipAction(clip);
   act.reset();
+  act.timeScale = anim.speed;     // 倍速直接交给 mixer，进度不跳
   act.setLoop(anim.loop ? THREE.LoopRepeat : THREE.LoopOnce, anim.loop ? Infinity : 1);
   act.clampWhenFinished = true;   // 末帧保持住，交给收势层往下接，不要一拍就弹回
   act.fadeIn(0.25).play();
@@ -4814,8 +4871,8 @@ async function playVrma(name) {
       if (tok === anim.token && anim.current) pendingAnimEnd = true;
     };
     mixer.addEventListener('finished', anim.finHandler);
-    // 兜底：万一 finished 没触发，也在片尾后收势
-    anim.timer = setTimeout(() => { if (tok === anim.token) pendingAnimEnd = true; }, clip.duration * 1000 + 400);
+    // 兜底：万一 finished 没触发，也在片尾后收势（片内时间 ÷ 倍速）
+    armAnimEvent(tok, clip.duration * 1000, () => { pendingAnimEnd = true; }, 400);
   }
   renderAnimList();
   return { ok: true, source: 'vrma', name, duration_ms: Math.round(clip.duration * 1000), tracks: clip.tracks.length, loop: anim.loop };
@@ -4824,6 +4881,8 @@ async function playVrma(name) {
 function stopAnim() {
   anim.token++;
   clearTimeout(anim.timer);
+  anim.nextAtMs = null;
+  anim.nextFn = null;
   const had = !!anim.current;
   anim.current = null;
   anim.curSource = null;
@@ -4889,6 +4948,37 @@ for (const [id, kind] of [['alib-pick-bvh', 'bvh'], ['alib-pick-vrma', 'vrma'], 
  * 这里只保证切到 MPL 页时清单是新的 */
 const alibClose = document.getElementById('alib-close');
 if (alibClose) alibClose.addEventListener('click', (e) => { e.stopPropagation(); closeAnimLib(); });
+
+/* ---------------- 倍速滑杆 ---------------- */
+const animSpeedEl = document.getElementById('s-anim-speed');
+const animSpeedVal = document.getElementById('v-anim-speed');
+function syncAnimSpeedUi() {
+  if (animSpeedVal) animSpeedVal.textContent = anim.speed.toFixed(2) + '×';
+  if (animSpeedEl && Math.abs(parseFloat(animSpeedEl.value) - anim.speed) > 1e-6) animSpeedEl.value = String(anim.speed);
+}
+if (animSpeedEl) {
+  animSpeedEl.value = String(anim.speed);
+  syncAnimSpeedUi();
+  // 滑杆自己吃事件：别让窗口 mousedown 当成拖模型，也别让拖动中断
+  for (const ev of ['mousedown', 'pointerdown', 'click', 'dblclick']) {
+    animSpeedEl.addEventListener(ev, (e) => e.stopPropagation());
+  }
+  const applySpeed = () => {
+    setAnimSpeed(parseFloat(animSpeedEl.value));
+    syncAnimSpeedUi();
+  };
+  animSpeedEl.addEventListener('input', applySpeed);
+  animSpeedEl.addEventListener('change', () => {
+    applySpeed();
+    say('播放速度 ' + anim.speed.toFixed(2) + '×', 900);
+  });
+  // 双击回原速：试动作时最常回到的地方
+  animSpeedEl.addEventListener('dblclick', () => {
+    setAnimSpeed(1);
+    syncAnimSpeedUi();
+    say('播放速度 1.00×', 900);
+  });
+}
 
 if (animBtnStop) animBtnStop.addEventListener('click', () => { stopAnim(); say('动作已停', 900); });
 // 点动画库不要触发窗口拖动/摸头（窗口的 mousedown 会冒泡到 dragging 逻辑）

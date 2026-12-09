@@ -103,6 +103,12 @@
     }
     .anim-tab:hover { background: rgba(124,140,255,.22); }
     .anim-tab.on { background: rgba(124,140,255,.42); border-color: rgba(150,165,255,.7); color: #fff; }
+    /* 倍速 */
+    .alib-speed { display: flex; align-items: center; gap: 7px; margin: 0 2px 6px; color: #aab2c8; }
+    .alib-speed label { flex: none; display: inline-flex; align-items: baseline; gap: 5px; font-size: 11px; white-space: nowrap; }
+    .alib-speed label span { color: #cfd6ff; font-variant-numeric: tabular-nums; }
+    .alib-speed input[type=range] { flex: 1; min-width: 0; height: 14px; accent-color: #7c8cff; }
+    .alib-speed input[type=range]:disabled { opacity: .4; }
 
     /* 右键菜单 */
     #ctxmenu {
@@ -220,6 +226,10 @@
     </div>
     <div class="anim-head"><span>动作</span><span id="v-anim">—</span></div>
     <div id="anim-list"><div class="anim-empty">载入中…</div></div>
+    <div class="alib-speed">
+      <label>倍速 <span id="v-anim-speed">1.00×</span></label>
+      <input id="s-anim-speed" type="range" min="0.25" max="2.5" step="0.05" value="1" title="双击回到 1.00×" />
+    </div>
     <div class="btns">
       <button id="b-anim-loop">循环</button>
       <button id="b-anim-stop">停止动作</button>
