@@ -126,6 +126,15 @@ const _balQ = new THREE.Quaternion();
  * 于是任意光标位置都必然映射成一个合法姿势，不存在「算不出来只好不动」。 */
 const HIP_FLEX = 1.95;      // 髋前屈上限 ≈ 112°（膝盖能抬到胸口）
 const HIP_EXT = 0.32;       // 髋后伸上限 ≈ 18°
+/* 站姿髋关节角度 ROM（位置盒之外的兜底）：
+ * 位置盒按「米」限制能到哪，管不住关节转到多少度 —— 尤其可及盒临时关闭时，
+ * 腿会被 IK 直接拉到光标处，可能出现抬过胸口、甩到身后这类非生理姿态。
+ * 数值取成人被动 ROM 的保守侧。 */
+const HIP_FLEX_ST = 1.75;   // 髋前屈 ≈ 100°
+const HIP_EXT_ST = 0.26;    // 髋后伸 ≈ 15°
+const HIP_ABD_ST = 0.73;    // 髋外展 ≈ 42°
+const HIP_ADD_ST = 0.35;    // 髋内收 ≈ 20°
+const KNEE_BEND_MIN = 0.07; // 膝最小屈曲 ≈ 4°：防止两骨 IK 把腿拉成一条直线（过伸）
 const HIP_ABD = 0.78;       // 髋外展上限 ≈ 45°
 const HIP_ADD = 0.55;       // 髋内收上限 ≈ 31°
 const SEAT_SINK = 0.04;     // 坐/躺姿往地面压的余地（脚不能穿地板）
@@ -329,6 +338,42 @@ function clampFoot(targetWorld, restWorld, hipWorld, outwardSign) {
   return _cfR;
 }
 
+/* 站姿髋关节角度夹取：在位置盒之后叠加一道「关节角」限制。
+ * 用法与 clampSeatLeg 一致 —— 把「髋→踝」方向换成身体坐标下的前屈角/外展角，
+ * 超界就把方向沿 ROM 边界转回来，距离保持不变（脚该伸多远还是多远）。
+ * 方向本来就在 ROM 内时原样返回，不引入任何浮点抖动。 */
+const _hsV = new THREE.Vector3();
+const _hsD = new THREE.Vector3();
+/* 只读：最近一次髋角夹取的输入/输出（度），给 debug 用 */
+const ROMDBG = { on: false, flex: 0, abd: 0, flexOut: 0, abdOut: 0 };
+
+function clampHipRom(targetWorld, hipWorld, outwardSign) {
+  if (!BF.ok) return targetWorld;
+  const out = _hsD.copy(targetWorld).sub(hipWorld);
+  const d = out.length();
+  if (d < 1e-5) return targetWorld;
+  const f = out.dot(BF.fwd);
+  const u = -out.dot(BF.up);                        // 沿「腿自然垂下」为正
+  const o = (out.dot(BF.out) * outwardSign);         // 外展为正
+  const flex = Math.atan2(f, u);
+  const abd = Math.atan2(o, Math.max(1e-5, Math.hypot(f, u)));
+  const flexC = clamp(flex, -HIP_EXT_ST, HIP_FLEX_ST);
+  const abdC = clamp(abd, -HIP_ADD_ST, HIP_ABD_ST);
+  const D2R = 180 / Math.PI;
+  ROMDBG.on = true;
+  ROMDBG.flex = flex * D2R; ROMDBG.abd = abd * D2R;
+  ROMDBG.flexOut = flexC * D2R; ROMDBG.abdOut = abdC * D2R;
+  if (flexC === flex && abdC === abd) return targetWorld;
+
+  const cf = Math.cos(flexC), sf = Math.sin(flexC), ca = Math.cos(abdC), sa = Math.sin(abdC);
+  _hsV.set(0, 0, 0)
+    .addScaledVector(BF.fwd, sf * ca)
+    .addScaledVector(BF.up, -cf * ca)
+    .addScaledVector(BF.out, sa * outwardSign)
+    .normalize();
+  return _hsD.copy(hipWorld).addScaledVector(_hsV, d);
+}
+
 /* 坐/躺姿：用「髋→踝」的方向 + 距离直接定姿势，不再划位置盒。
  * 方向按髋关节 ROM 夹（屈/伸/外展/内收），距离单独决定屈膝量 —— 两者相互独立，
  * 所以任意光标位置都必然映射成一个合法姿势：方向超界就沿 ROM 边界滑，
@@ -451,14 +496,19 @@ export function solveLeg(side, targetWorld, weight, vrm, nodes, toesNode, restBo
     : (side === 'left' ? 1 : -1);
 
   const reach = l1 + l2;
-  const dMax = reach * (1 - REACH_MARGIN);
+  /* 膝不完全打直：除了留长度余量，再按「最小屈曲角」反算一个距离上限。
+   * 两骨 IK 里踝离髋越近、膝弯越多；距离等于 l1+l2 时就是完全伸直（过伸）。 */
+  const dMaxKnee = Math.sqrt(l1 * l1 + l2 * l2 + 2 * l1 * l2 * Math.cos(KNEE_BEND_MIN));
+  const dMax = Math.min(reach * (1 - REACH_MARGIN), dMaxKnee);
   const dMin = Math.abs(l1 - l2) * 1.02 + 1e-3;
 
   /* 站姿划位置盒，坐/躺姿改走「方向 + 距离」：两者都夹完之后再统一进解析 IK。
    * 坐/躺姿也走 IK 之后，脚是真的「到得了」光标，而不是只朝那个方向摆一下。 */
   const target = seated
     ? (clampSeatLeg(targetWorld, restW, Hp, outwardSign, dMin, dMax) || _cfR.copy(restW))
-    : clampFoot(targetWorld, restW, Hp, outwardSign);
+    /* 站姿再叠一道关节角限制：位置盒管「能到哪」，它管「关节转到多少度才算生理」。
+     * 位置盒开着时两者几乎重合，只有盒子被关掉或目标极远时才真正生效。 */
+    : clampHipRom(clampFoot(targetWorld, restW, Hp, outwardSign), Hp, outwardSign);
 
   /* 静息死区：目标贴着静息位就不解 IK，原姿势一个像素都不动 */
   const near = target.distanceTo(restW);
@@ -936,6 +986,10 @@ export function createFootFollow() {
     return {
       track: D.track, live: D.live, blocked: D.blocked, seated: D.seated,
       boxOff,
+      rom: ROMDBG.on
+        ? { flex: +ROMDBG.flex.toFixed(1), abd: +ROMDBG.abd.toFixed(1),
+            flexOut: +ROMDBG.flexOut.toFixed(1), abdOut: +ROMDBG.abdOut.toFixed(1) }
+        : null,
       hasOfs: D.hasOfs, ofs: D.hasOfs ? r(D.ofs) : null,
       weight: +D.weight.toFixed(2), solveW: +D.solveW.toFixed(3),
       near: +D.near.toFixed(3), d0: +D.d0.toFixed(3), dMax: +D.dMax.toFixed(3),
