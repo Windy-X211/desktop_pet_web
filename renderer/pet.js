@@ -3741,16 +3741,23 @@ function runProbe() {
   return hit;
 }
 
+/* 光标 → 世界点：求交平面必须过「模型当前所在的深度」。
+ * 平面固定钉在加载时的原点（camTarget）时，模型被 walk/pull/peek 挪走后，
+ * 同一个屏幕像素拿到的世界点会整体偏离模型 —— 手的 IK 目标跟着偏，
+ * 观感就是「手不在光标下、跑到模型侧面或背后」。
+ * 平面随模型一起平移后，屏幕上任意一点都稳定落在「模型面前、与模型同深度」
+ * 的那一面上，手就始终贴着屏幕平面跟光标走。
+ * 像素↔米（pxPerMeter）仍以 camTarget 为基准，居中手感不变。 */
 function updatePointerWorld(clientX, clientY) {
   pointerNDC.x = (clientX / window.innerWidth) * 2 - 1;
   pointerNDC.y = -(clientY / window.innerHeight) * 2 + 1;
   const v = new THREE.Vector3(pointerNDC.x, pointerNDC.y, 0.5).unproject(camera);
   const dir = v.sub(camera.position).normalize();
-  // 用「过模型原点中心、垂直于视线」的平面求交：轨道转到侧面时也不会算飞
-  // 平面固定在原点帧（camTarget），模型位移由消费方的原点帧换算抵消
   const fwd = camera.getWorldDirection(new THREE.Vector3());
   const denom = dir.dot(fwd);
-  const t = Math.abs(denom) > 1e-3 ? camTarget.clone().sub(camera.position).dot(fwd) / denom : 5;
+  const planeP = camTarget.clone();
+  if (vrm) planeP.add(modelWorldOffset());
+  const t = Math.abs(denom) > 1e-3 ? planeP.sub(camera.position).dot(fwd) / denom : 5;
   pointerWorld.copy(camera.position).add(dir.multiplyScalar(Math.max(0.2, t)));
   // 这里必须是世界坐标：拉手/踩脚/撸头的消费方都会自己 worldToLocal。
   // 以前按 walk.offset 再减一次是重复补偿（漫步时会偏半个身位），拉拽位移更是完全没算。
