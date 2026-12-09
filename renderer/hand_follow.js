@@ -70,8 +70,10 @@ const ELBOW_BEND_MIN = 0.10;  // 肘最小屈曲 ≈ 6°：防止两骨 IK 把�
  * 这道下限把目标沿身体「前」推出去，手只会停在胸前，不会穿到背侧。 */
 const MIN_FRONT = 0.12;
 
-/* 临时开关：关掉站姿「可及盒」的位置夹取，改由肩 ROM + 臂长兜底。验收后改回 false。 */
-let boxOff = true;
+/* 可及盒开关：false = 启用位置盒（默认，恢复原行为）；
+ * true = 临时关闭位置夹取，改由肩 ROM + pushInFront 兜底（可用 ws 命令 hand.box 切换）。
+ * 肩 ROM 那套只在 boxOff 分支里生效，盒子模式下完全不参与计算。 */
+let boxOff = false;
 
 /* 只读：最近一次肩角夹取的输入/输出（度） */
 const SROM = { on: false, flex: 0, abd: 0, flexOut: 0, abdOut: 0 };
