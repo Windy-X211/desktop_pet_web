@@ -5157,6 +5157,13 @@ window.pet.onCommand(async (msg) => {
       case 'foot.box':
         return reply(true, { boxOff: footFollow.setBox(msg.off !== false) });
 
+      /* 临时：手部可及盒开关（off:true 关闭位置夹取，改由肩 ROM 兜底） */
+      case 'hand.box':
+        return reply(true, { boxOff: handFollow.setBox(msg.off !== false) });
+
+      case 'hand.debug':
+        return reply(true, handFollow.debug());
+
       case 'view.get':
         return reply(true, { sceneYaw: vrm ? +vrm.scene.rotation.y.toFixed(3) : null, orbitYaw: +orbit.yawDeg.toFixed(2), orbitPitch: +orbit.pitchDeg.toFixed(2), zoom: +zoomScale.toFixed(2), facing: +facing.cur.toFixed(3), walking: walk.on, dir: walk.dir, dist: +walk.dist.toFixed(3), meters: walk.meters, stride: +walk.stride.toFixed(3), phase: +walk.phase.toFixed(2), pxPerMeter: +pxPerMeter().toFixed(1), fade: +walk.fade.toFixed(2), offset: +walk.offset.toFixed(3), look: [+lookSm.yaw.toFixed(2), +lookSm.pitch.toFixed(2)], legX: NORM.get('leftUpperLeg') ? +(NORM.get('leftUpperLeg').rotation.x * 180 / Math.PI).toFixed(1) : null, pull: { on: handPull.active, w: +handPull.w.toFixed(2), armW: +handPull.armW.toFixed(2), cool: +handPull.cool.toFixed(2), dir: handPull.dir, stage: handPull.stage, shift: +handPull.shift.toFixed(3), travel: +handPull.travel.toFixed(3) } });
 

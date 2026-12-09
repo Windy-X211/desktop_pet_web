@@ -55,6 +55,22 @@ const ARM_TWIST_SEAT = 0.12;
 const WRIST_TWIST = 0.35;
 const WRIST_TWIST_SEAT = 0.24;
 
+/* ---- 站姿肩关节角度 ROM ----
+ * 站姿原来只有「可及盒」（按米：前向 0.14~0.52、横向 0.42、肩高 ±）。
+ * 盒子管「手能到哪」，管不住「肩转到多少度」；关掉盒子后必须靠角度兜底，
+ * 否则光标拉到极远处会把肩解成反关节。数值取成人保守 ROM，与坐姿同一套量级。 */
+const S_FLEX_ST = 2.55;   // 肩前屈 ≈ 146°
+const S_EXT_ST = 0.70;    // 肩后伸 ≈ 40°
+const S_ABD_ST = 1.92;    // 肩外展 ≈ 110°
+const S_ADD_ST = 0.52;    // 肩内收 ≈ 30°
+const ELBOW_BEND_MIN = 0.10;  // 肘最小屈曲 ≈ 6°：防止两骨 IK 把手臂拉直锁死
+
+/* 临时开关：关掉站姿「可及盒」的位置夹取，改由肩 ROM + 臂长兜底。验收后改回 false。 */
+let boxOff = true;
+
+/* 只读：最近一次肩角夹取的输入/输出（度） */
+const SROM = { on: false, flex: 0, abd: 0, flexOut: 0, abdOut: 0 };
+
 /* ---- 身体坐标系（同上：站着与世界轴重合，坐/躺跟着身体走） ---- */
 const BFH = {
   up: new THREE.Vector3(0, 1, 0),
@@ -263,6 +279,40 @@ function clampToReachable(targetWorld, scene, shLocal, bodyX, outwardSign) {
   return scene.localToWorld(out);
 }
 
+/* 站姿肩关节角度夹取（可及盒关闭时的替代）：与坐姿 clampSeatArm 同一套算法，
+ * 只把「肩→腕」方向按 ROM 夹角，距离保持不变 —— 手该伸多远还是多远，
+ * 只是不允许肩转到非生理角度（举过头顶、甩到背后、横穿身体）。 */
+const _srD = new THREE.Vector3();
+const _srV = new THREE.Vector3();
+
+function clampShoulderRom(targetWorld, shoulderWorld, outwardSign) {
+  if (!BFH.ok) return targetWorld;
+  const out = _srD.copy(targetWorld).sub(shoulderWorld);
+  const d = out.length();
+  if (d < 1e-5) return targetWorld;
+
+  const f = out.dot(BFH.fwd);
+  const u = -out.dot(BFH.up);                        // 沿「手自然垂下」为正
+  const o = out.dot(BFH.out) * outwardSign;
+  const flex = Math.atan2(f, u);
+  const abd = Math.atan2(o, Math.max(1e-5, Math.hypot(f, u)));
+  const flexC = THREE.MathUtils.clamp(flex, -S_EXT_ST, S_FLEX_ST);
+  const abdC = THREE.MathUtils.clamp(abd, -S_ADD_ST, S_ABD_ST);
+  const D2R = 180 / Math.PI;
+  SROM.on = true;
+  SROM.flex = flex * D2R; SROM.abd = abd * D2R;
+  SROM.flexOut = flexC * D2R; SROM.abdOut = abdC * D2R;
+  if (flexC === flex && abdC === abd) return targetWorld;
+
+  const cf = Math.cos(flexC), sf = Math.sin(flexC), ca = Math.cos(abdC), sa = Math.sin(abdC);
+  _srV.set(0, 0, 0)
+    .addScaledVector(BFH.fwd, sf * ca)
+    .addScaledVector(BFH.up, -cf * ca)
+    .addScaledVector(BFH.out, sa * outwardSign)
+    .normalize();
+  return _srD.copy(shoulderWorld).addScaledVector(_srV, d);
+}
+
 /* 坐/躺姿：用「肩→腕」的方向 + 距离定姿势，不再用位置盒。
  * 方向按肩 ROM 夹（前屈/后伸/外展/内收），距离唯一决定肘的屈曲角（余弦定理），
  * 于是任意光标位置都映射成一个合法姿势 —— 不会因为盒子太紧而「跟不动」，
@@ -319,6 +369,11 @@ function clampSeatArm(targetWorld, shoulderWorld, restWorld, outwardSign, dMin, 
 function computeTarget(pointerWorld, vrm, out) {
   const scene = vrm.scene;
   out.copy(pointerWorld);
+  if (boxOff) {
+    /* 可及盒关闭：不再夹局部前向/横向，只保留一点上抬（站姿模型只绕 Y 旋转，世界 y = 局部 y） */
+    out.y += UP_OFFSET;
+    return out;
+  }
   scene.worldToLocal(out);
   out.z = THREE.MathUtils.clamp(out.z, FORWARD_MIN, FORWARD_MAX);
   out.x = THREE.MathUtils.clamp(out.x, -SIDE_LIMIT, SIDE_LIMIT);
@@ -389,12 +444,18 @@ export function solveArm(side, targetWorld, weight, vrm, nodes, free, seated, re
 
   let target;
   const reach = l1 + l2;
-  const dMax = reach * (1 - REACH_MARGIN);
+  /* 肘不完全打直：留长度余量之外，再按「最小屈曲角」反算距离上限，防手臂被拉成直线。
+   * 只作用于站姿；坐/躺姿的屈肘量由坐姿夹取里的 dMin/dMax 决定，手感保持不变。 */
+  const dMaxElbow = Math.sqrt(l1 * l1 + l2 * l2 + 2 * l1 * l2 * Math.cos(ELBOW_BEND_MIN));
+  const dMax = seated
+    ? reach * (1 - REACH_MARGIN)
+    : Math.min(reach * (1 - REACH_MARGIN), dMaxElbow);
   const dMin = Math.abs(l1 - l2) * 1.02 + 1e-3;
 
   if (free) target = targetWorld;
   else if (seated) target = clampSeatArm(targetWorld, S, (restBone && restBone.ok) ? restBone.pos : null,
     outwardSign, dMin, dMax) || targetWorld;
+  else if (boxOff) target = clampShoulderRom(targetWorld, S, outwardSign);
   else target = clampToReachable(targetWorld, scene, shLocal, bodyX, outwardSign);
 
   const dir = _dir.copy(target).sub(S);
@@ -407,7 +468,11 @@ export function solveArm(side, targetWorld, weight, vrm, nodes, free, seated, re
   /* 二次夹取：目标超出臂长时会沿原方向继续前伸到 dMax，
    * 这一步可能越过身体中线、扎进躯干 —— 所以对「延伸后的可达点」再夹一次。
    * 坐/躺姿已经用身体坐标夹过了，这里再来一次世界盒会把躺姿的手拽到身体上方。 */
-  if (!free && !seated) aimPoint.copy(clampToReachable(aimPoint, scene, shLocal, bodyX, outwardSign));
+  if (!free && !seated) {
+    aimPoint.copy(boxOff
+      ? clampShoulderRom(aimPoint, S, outwardSign)
+      : clampToReachable(aimPoint, scene, shLocal, bodyX, outwardSign));
+  }
   if (free) aimPoint.copy(S).addScaledVector(dir, Math.min(dMax, Math.max(dMin, d0)));
 
   let aimDir = _dir.copy(aimPoint).sub(S);
@@ -750,6 +815,24 @@ export function createHandFollow() {
     return info(engaged, nodes, camera, weight);
   }
 
-  return { apply, reset, get weights() { return { ...w }; }, get engaged() { return engaged; } };
+  /* 临时：手部可及盒开关（true = 关闭位置夹取，改由肩 ROM 兜底）。返回当前状态。 */
+  function setBox(off) {
+    boxOff = !!off;
+    return boxOff;
+  }
+
+  function debug() {
+    return {
+      boxOff,
+      engaged: engaged,
+      weights: { left: +w.left.toFixed(2), right: +w.right.toFixed(2) },
+      rom: SROM.on
+        ? { flex: +SROM.flex.toFixed(1), abd: +SROM.abd.toFixed(1),
+            flexOut: +SROM.flexOut.toFixed(1), abdOut: +SROM.abdOut.toFixed(1) }
+        : null
+    };
+  }
+
+  return { apply, reset, debug, setBox, get boxOff() { return boxOff; }, get weights() { return { ...w }; }, get engaged() { return engaged; } };
 }
 

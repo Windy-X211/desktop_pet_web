@@ -1470,6 +1470,8 @@ async function handle(cmd) {
     case 'view.get':
     case 'foot.debug':
     case 'foot.box':
+    case 'hand.box':
+    case 'hand.debug':
     case 'view.reset':
     case 'view.set':
     case 'touch.sim':
