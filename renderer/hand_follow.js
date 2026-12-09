@@ -64,6 +64,11 @@ const S_EXT_ST = 0.70;    // 肩后伸 ≈ 40°
 const S_ABD_ST = 1.92;    // 肩外展 ≈ 110°
 const S_ADD_ST = 0.52;    // 肩内收 ≈ 30°
 const ELBOW_BEND_MIN = 0.10;  // 肘最小屈曲 ≈ 6°：防止两骨 IK 把手臂拉直锁死
+/* 手（腕）相对肩至少要在身体前方这么多米：约等于躯干半厚 + 余量。
+ * 可及盒关掉后，光标落在躯干范围内时求交平面在模型中心深度，
+ * 世界点就在躯干里甚至肩后，肩→腕的前向分量变负 —— 手会绕到背后穿出来。
+ * 这道下限把目标沿身体「前」推出去，手只会停在胸前，不会穿到背侧。 */
+const MIN_FRONT = 0.12;
 
 /* 临时开关：关掉站姿「可及盒」的位置夹取，改由肩 ROM + 臂长兜底。验收后改回 false。 */
 let boxOff = true;
@@ -313,6 +318,18 @@ function clampShoulderRom(targetWorld, shoulderWorld, outwardSign) {
   return _srD.copy(shoulderWorld).addScaledVector(_srV, d);
 }
 
+/* 手不许落后于「肩前 MIN_FRONT」这一层：超界的点沿身体前向推出去，
+ * 上下左右的分量一个不动，所以手是「贴着身前那一面走」而不是被整体拉走。 */
+const _fpV = new THREE.Vector3();
+
+function pushInFront(targetWorld, shoulderWorld, minFront) {
+  if (!BFH.ok) return targetWorld;
+  const d = _fpV.copy(targetWorld).sub(shoulderWorld);
+  const f = d.dot(BFH.fwd);
+  if (f >= minFront) return targetWorld;
+  return _fpV.copy(targetWorld).addScaledVector(BFH.fwd, minFront - f);
+}
+
 /* 坐/躺姿：用「肩→腕」的方向 + 距离定姿势，不再用位置盒。
  * 方向按肩 ROM 夹（前屈/后伸/外展/内收），距离唯一决定肘的屈曲角（余弦定理），
  * 于是任意光标位置都映射成一个合法姿势 —— 不会因为盒子太紧而「跟不动」，
@@ -455,7 +472,7 @@ export function solveArm(side, targetWorld, weight, vrm, nodes, free, seated, re
   if (free) target = targetWorld;
   else if (seated) target = clampSeatArm(targetWorld, S, (restBone && restBone.ok) ? restBone.pos : null,
     outwardSign, dMin, dMax) || targetWorld;
-  else if (boxOff) target = clampShoulderRom(targetWorld, S, outwardSign);
+  else if (boxOff) target = pushInFront(clampShoulderRom(targetWorld, S, outwardSign), S, MIN_FRONT);
   else target = clampToReachable(targetWorld, scene, shLocal, bodyX, outwardSign);
 
   const dir = _dir.copy(target).sub(S);
@@ -470,7 +487,7 @@ export function solveArm(side, targetWorld, weight, vrm, nodes, free, seated, re
    * 坐/躺姿已经用身体坐标夹过了，这里再来一次世界盒会把躺姿的手拽到身体上方。 */
   if (!free && !seated) {
     aimPoint.copy(boxOff
-      ? clampShoulderRom(aimPoint, S, outwardSign)
+      ? pushInFront(clampShoulderRom(aimPoint, S, outwardSign), S, MIN_FRONT)
       : clampToReachable(aimPoint, scene, shLocal, bodyX, outwardSign));
   }
   if (free) aimPoint.copy(S).addScaledVector(dir, Math.min(dMax, Math.max(dMin, d0)));
