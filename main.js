@@ -1469,6 +1469,7 @@ async function handle(cmd) {
     case 'region.list':
     case 'view.get':
     case 'foot.debug':
+    case 'foot.box':
     case 'view.reset':
     case 'view.set':
     case 'touch.sim':

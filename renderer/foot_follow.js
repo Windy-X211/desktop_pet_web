@@ -301,7 +301,13 @@ const _cfT = new THREE.Vector3();
 const _cfR = new THREE.Vector3();
 const _cfH = new THREE.Vector3();
 
+/* 临时开关：关掉「可及盒」的位置/中线夹取，让脚直接去光标所在点。
+ * 只用于定位「脚够不着是盒子吃掉的还是 IK 解不出来的」，验收后改回 false。
+ * 注意：关掉后关节极限仍由 solveLeg 的 dMax 兜着，不会把腿拉断。 */
+let boxOff = true;
+
 function clampFoot(targetWorld, restWorld, hipWorld, outwardSign) {
+  if (boxOff) return _cfT.copy(targetWorld);
   const bf = BF;
   const out = _cfT.copy(targetWorld).sub(restWorld);
   const do_ = out.dot(bf.out);
@@ -929,6 +935,7 @@ export function createFootFollow() {
     const dist = (a, b) => +a.distanceTo(b).toFixed(3);
     return {
       track: D.track, live: D.live, blocked: D.blocked, seated: D.seated,
+      boxOff,
       hasOfs: D.hasOfs, ofs: D.hasOfs ? r(D.ofs) : null,
       weight: +D.weight.toFixed(2), solveW: +D.solveW.toFixed(3),
       near: +D.near.toFixed(3), d0: +D.d0.toFixed(3), dMax: +D.dMax.toFixed(3),
@@ -994,5 +1001,11 @@ export function createFootFollow() {
     return { w: +p.w.toFixed(2), d: +p.d.toFixed(0), inner: +p.inner.toFixed(0), outer: +p.outer.toFixed(0), hold: +p.hold.toFixed(0) };
   }
 
-  return { apply, reset, debug, get weights() { return { ...w }; }, get engaged() { return engaged; } };
+  /* 临时：可及盒开关（true = 关闭夹取）。返回当前状态，便于确认。 */
+  function setBox(off) {
+    boxOff = !!off;
+    return boxOff;
+  }
+
+  return { apply, reset, debug, setBox, get boxOff() { return boxOff; }, get weights() { return { ...w }; }, get engaged() { return engaged; } };
 }
